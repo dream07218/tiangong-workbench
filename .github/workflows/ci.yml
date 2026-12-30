@@ -91,7 +91,7 @@ jobs:
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'e2e.log'
           $ErrorActionPreference = 'Continue'
-          & ./installer/test-installer.ps1 *>&1 | Tee-Object -FilePath $log | Out-Host
+          & pwsh -NoProfile -File ./installer/test-installer.ps1 *>&1 | Tee-Object -FilePath $log | Out-Host
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             $txt = Get-Content -LiteralPath $log -Raw -Encoding UTF8
