@@ -1,0 +1,34 @@
+name: Import sanitized project files
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/import-project.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and extract
+        run: |
+          curl -L --fail --retry 3 --retry-delay 2 -o /tmp/project.zip "https://aka.doubaocdn.com/s/btURouH9kc"
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/project.zip').extractall('.')"
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "feat: 导入天工工作台 v4.0 脱敏项目文件 [skip ci]"
+            git push
+          fi
