@@ -13,6 +13,14 @@
 - **界面定制**：深色 / 浅色主题，8 套强调色，星砂 / 经纬 / 流光 / 无底纹，品牌名称与副标，侧栏宽度 176–280 px，全部实时预览并持久化。
 - **全局热键**：`F8` 启停当前原生工具，`F9` 停止全部，`F12` 停止当前 Q 脚本。
 
+## 下载安装包（推荐）
+
+**[下载 天工工作台 v4.0.0 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.0.0/TianGong-Workbench-v4.0.0-Setup.exe)**（约 285 KB，见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)）
+
+- 双击安装，可自选安装目录；默认 `%LOCALAPPDATA%\Programs\TianGong`，无需管理员权限。
+- 自动创建桌面与开始菜单快捷方式，可选安装完成后立即启动。
+- 安装包已内置主程序、脚本库与使用说明，可随时通过 Windows「应用和功能」或安装目录下的 `uninstall.exe` 卸载。
+
 ## 直接运行
 
 下载仓库根目录的 `天工工作台.exe` 即可运行（清单要求管理员权限，用于全局热键与键鼠模拟）；相同目录需保留 `脚本库\`。
