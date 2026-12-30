@@ -1,0 +1,622 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows;
+using System.Windows.Media;
+
+namespace QmModern {
+  #region Win32
+  [StructLayout(LayoutKind.Sequential)]
+  struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Explicit)]
+  struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct INPUT { public uint type; public INPUTUNION U; }
+
+  static class Native {
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")]
+    public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+    [DllImport("user32.dll")]
+    public static extern bool LockWorkStation();
+    [DllImport("kernel32.dll")]
+    public static extern uint SetThreadExecutionState(uint esFlags);
+    [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uMilliseconds);
+    [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uMilliseconds);
+    [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    public static readonly int InputSize = Marshal.SizeOf(typeof(INPUT));
+
+    public static bool IsExtendedKey(int vk) {
+      switch (vk) {
+        case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28: case 0x2D: case 0x2E: return true;
+      }
+      return false;
+    }
+
+    /// <summary>发送一次完整按键（按下+抬起）</summary>
+    public static void TapKey(int vk) {
+      INPUT[] a = new INPUT[2];
+      a[0].type = 1;
+      a[0].U.ki.wVk = (ushort)vk;
+      a[0].U.ki.wScan = (ushort)MapVirtualKey((uint)vk, 0);
+      a[0].U.ki.dwFlags = IsExtendedKey(vk) ? 1u : 0u;
+      a[1] = a[0];
+      a[1].U.ki.dwFlags |= 2u;
+      SendInput(2, a, InputSize);
+    }
+
+    public static void TapMouse(bool right) {
+      uint down = right ? 0x0008u : 0x0002u;
+      uint up = right ? 0x0010u : 0x0004u;
+      INPUT[] a = new INPUT[2];
+      a[0].type = 0; a[0].U.mi.dwFlags = down;
+      a[1].type = 0; a[1].U.mi.dwFlags = up;
+      SendInput(2, a, InputSize);
+    }
+  }
+  #endregion
+
+  public static class Config {
+    public static string ThemeName = "dark";
+    public static string AccentHex = "";                // 空 = 默认流金（随深浅色适配）
+    public static string Pattern = "dots";              // dots / grid / lines / none
+    public static string BrandName = "天工";
+    public static string BrandMeta = "TIANGONG · AUTOMATION SUITE";
+    public static int UiVersion = 4;
+    public static int SideWidth = 198;
+    public static int ClickerBtn = 0;   // 0 左 1 右
+    public static int ClickerMs = 50;
+    public static int PagerKey = 34;    // VK_NEXT PageDown
+    public static int PagerSec = 5;
+    public static int RepeatKey = 70;   // 'F'
+    public static int RepeatMs = 50;
+    public static int PomoWork = 45;
+    public static int PomoBreak = 5;
+    public static int JiggleSec = 60;
+    public static string Selected = "clicker";
+
+    // 测试 / 离屏截图用：可重定向配置文件并禁止读写真实配置
+    public static string OverridePath = null;
+    public static bool SuppressLoad = false;
+    public static bool SuppressSave = false;
+
+    static string PathCfg {
+      get {
+        if (!string.IsNullOrEmpty(OverridePath)) return OverridePath;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TianGong", "config.ini");
+      }
+    }
+
+    static string LegacyPathCfg {
+      get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "QMacroStudio", "config.ini"); }
+    }
+
+    public static string CleanText(string v, int max) {
+      if (v == null) return "";
+      v = v.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
+      while (v.IndexOf("  ", StringComparison.Ordinal) >= 0) v = v.Replace("  ", " ");
+      v = v.Trim();
+      if (v.Length > max) v = v.Substring(0, max).Trim();
+      return v;
+    }
+
+    public static void ResetAppearance() {
+      ThemeName = "dark"; AccentHex = ""; Pattern = "dots";
+      BrandName = "天工"; BrandMeta = "TIANGONG · AUTOMATION SUITE"; SideWidth = 198;
+    }
+
+    public static void ResetAllForShot() {
+      ResetAppearance();
+      ClickerBtn = 0; ClickerMs = 50; PagerKey = 34; PagerSec = 5; RepeatKey = 70; RepeatMs = 50;
+      PomoWork = 45; PomoBreak = 5; JiggleSec = 60; Selected = "clicker";
+    }
+
+    public static void Load() {
+      if (SuppressLoad) return;
+      try {
+        bool migratedFile = false;
+        string file = PathCfg;
+        if (!File.Exists(file)) {
+          if (File.Exists(LegacyPathCfg)) { file = LegacyPathCfg; migratedFile = true; }
+          else return;
+        }
+        UiVersion = 0;
+        foreach (string line in File.ReadAllLines(file)) {
+          int i = line.IndexOf('=');
+          if (i <= 0) continue;
+          string k = line.Substring(0, i).Trim(); string v = line.Substring(i + 1).Trim();
+          int n; bool ok = int.TryParse(v, out n);
+          switch (k) {
+            case "ui_version": if (ok) UiVersion = n; break;
+            case "theme": ThemeName = v == "light" ? "light" : "dark"; break;
+            case "accent": AccentHex = v.Length == 0 ? "" : (Theme.NormalizeHex(v) ?? AccentHex); break;
+            case "pattern": if (v == "dots" || v == "grid" || v == "lines" || v == "none") Pattern = v; break;
+            case "brand": { string bn = CleanText(v, 12); if (bn.Length > 0) BrandName = bn; break; }
+            case "brand_meta": BrandMeta = CleanText(v, 40); break;
+            case "side_width": if (ok) SideWidth = Math.Max(176, Math.Min(280, n)); break;
+            case "clicker_btn": if (ok) ClickerBtn = n; break;
+            case "clicker_ms": if (ok) ClickerMs = n; break;
+            case "pager_key": if (ok) PagerKey = n; break;
+            case "pager_sec": if (ok) PagerSec = n; break;
+            case "repeat_key": if (ok) RepeatKey = n; break;
+            case "repeat_ms": if (ok) RepeatMs = n; break;
+            case "pomo_work": if (ok) PomoWork = n; break;
+            case "pomo_break": if (ok) PomoBreak = n; break;
+            case "jiggle_sec": if (ok) JiggleSec = Math.Max(10, Math.Min(300, n)); break;
+            case "selected": Selected = v; break;
+          }
+        }
+        // 旧版默认品牌与年份字样迁移到「天工」；用户自定义的品牌 / 主题 / 色号 / 工具参数原样保留
+        if (UiVersion < 4) {
+          if (BrandName == "按键精灵") BrandName = "天工";
+          if (BrandMeta.IndexOf("QMACRO", StringComparison.OrdinalIgnoreCase) >= 0 || BrandMeta.IndexOf("2014", StringComparison.Ordinal) >= 0) BrandMeta = "TIANGONG · AUTOMATION SUITE";
+          UiVersion = 4;
+          Save();
+        } else if (migratedFile) {
+          Save();
+        }
+      } catch { }
+    }
+
+    public static void Save() {
+      if (SuppressSave) return;
+      try {
+        Directory.CreateDirectory(Path.GetDirectoryName(PathCfg));
+        string bn = CleanText(BrandName, 12); if (bn.Length == 0) bn = "天工";
+        string bm = CleanText(BrandMeta, 40);
+        File.WriteAllLines(PathCfg, new string[] {
+          "ui_version=4", "theme=" + ThemeName, "accent=" + (AccentHex ?? ""), "pattern=" + (Pattern ?? "dots"),
+          "brand=" + bn, "brand_meta=" + bm, "side_width=" + SideWidth,
+          "clicker_btn=" + ClickerBtn, "clicker_ms=" + ClickerMs,
+          "pager_key=" + PagerKey, "pager_sec=" + PagerSec, "repeat_key=" + RepeatKey, "repeat_ms=" + RepeatMs,
+          "pomo_work=" + PomoWork, "pomo_break=" + PomoBreak, "jiggle_sec=" + JiggleSec, "selected=" + Selected
+        });
+      } catch { }
+    }
+  }
+
+  /// <summary>原生工具引擎：同一时刻只运行一个工具；F9 停止。</summary>
+  public static class Engine {
+    public static volatile string ActiveId = null;
+    public static volatile string Phase = "";      // countdown / running / work / break
+    public static volatile string RunDesc = "";
+    public static volatile string ActiveKind = "tool"; // tool / script
+    public static volatile string ActiveScriptName = "";
+    public static volatile string ActiveScriptStopKey = "";
+    public static volatile string LastScriptName = "";
+    public static volatile string LastScriptResult = "";
+    public static volatile bool LastScriptOk = true;
+    public static bool LockRunning { get { return ActiveId == "lock"; } }
+    public static Action<string, string, bool> ScriptDone; // name, result, ok（UI 线程）
+    // 宏录制完成后的待处理结果（由 UI 线程在 SyncEngine 里消费）
+    public static volatile string PendingRecorderPath = null;
+    public static volatile string PendingRecorderEmpty = null;
+    public static volatile int PendingRecorderSteps = 0;
+    public static string RecorderDir = "";
+
+    static int _gen = 0;
+    static volatile bool _stop = false;
+    static Thread _thread;
+    static long _deadline;                          // DateTime.UtcNow.Ticks
+
+    public static Action Changed;                   // UI 线程上触发
+    public static Action<string, string, Color, int> Notice; // title, msg, accent, autoCloseSec
+
+    static void Raise() {
+      try {
+        var d = Application.Current.Dispatcher;
+        if (d == null) return;
+        if (d.CheckAccess()) { if (Changed != null) Changed(); }
+        else d.BeginInvoke(new Action(delegate { if (Changed != null) Changed(); }));
+      } catch { }
+    }
+
+    public static int RemainSec {
+      get {
+        double s = (Interlocked.Read(ref _deadline) - DateTime.UtcNow.Ticks) / 1e7;
+        if (s < 0) s = 0;
+        return (int)Math.Ceiling(s);
+      }
+    }
+
+    public static string StatusText(string id) {
+      if (ActiveId != id) return "空闲";
+      if (id == "qscript") return "运行中";
+      string ph = Phase;
+      if (ph == "countdown") return "即将开始 · " + RemainSec + " 秒";
+      if (id == "pomodoro") {
+        int r = RemainSec;
+        string t = (r / 60).ToString("00") + ":" + (r % 60).ToString("00");
+        return (ph == "break" ? "休息中 · " : "专注中 · ") + t;
+      }
+      if (id == "lock") return ph == "running" ? "正在锁屏…" : "即将锁屏 · " + RemainSec + " 秒";
+      return "运行中 · " + RunDesc;
+    }
+
+    public static string ShortText {
+      get {
+        string id = ActiveId; if (id == null) return "";
+        if (ActiveKind == "script") return "脚本 · " + ActiveScriptName + " · 运行中";
+        return Tools.Name(id) + " · " + StatusText(id);
+      }
+    }
+
+    /// <summary>用内置 Q 语言解释器运行脚本（后台线程）。</summary>
+    public static void StartScript(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName) {
+      StopAll();
+      int g = Interlocked.Increment(ref _gen);
+      _stop = false;
+      ActiveKind = "script"; ActiveScriptName = name; ActiveScriptStopKey = stopKeyName ?? "";
+      ActiveId = "qscript"; Phase = "running"; RunDesc = "";
+      LastScriptName = name; LastScriptResult = ""; LastScriptOk = true;
+      Thread t = new Thread(delegate () {
+        Native.timeBeginPeriod(1);
+        string result = "执行完成"; bool ok = true;
+        try {
+          Win32ScriptHost host = new Win32ScriptHost(delegate { return _stop; });
+          host.ScriptDirectory = scriptDir ?? "";
+          QInterpreter it = new QInterpreter(code, host);
+          it.RepeatType = repeatType; it.RepeatNumber = repeatNumber;
+          it.TraceSink = delegate (string tx) { Program.Log("Q Trace: " + tx); };
+          it.Run();
+        } catch (QStopException) { result = "已手动停止"; }
+        catch (QEndScriptException) { result = "脚本执行结束"; }
+        catch (QError qe) { result = "第 " + qe.Line + " 行：" + qe.Message; ok = false; }
+        catch (Exception ex) { result = "内部错误：" + ex.Message; ok = false; }
+        finally { Native.timeEndPeriod(1); }
+        if (Volatile.Read(ref _gen) == g) {
+          ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
+          ActiveId = null; Phase = ""; RunDesc = "";
+          LastScriptResult = result; LastScriptOk = ok; LastScriptName = name;
+          Raise();
+          try {
+            var d = Application.Current != null ? Application.Current.Dispatcher : null;
+            if (d != null) d.BeginInvoke(new Action(delegate { if (ScriptDone != null) ScriptDone(name, result, ok); }));
+          } catch { }
+        }
+      });
+      t.IsBackground = true; t.Name = "qscript";
+      _thread = t;
+      t.Start();
+      Raise();
+      Program.Log("Engine.StartScript " + name);
+    }
+
+    public static void SetDeadlineForShot(double seconds) { Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddSeconds(seconds).Ticks); }
+
+    public static void Start(string id) {
+      StopAll();
+      int g = Interlocked.Increment(ref _gen);
+      _stop = false;
+      // 先算好运行描述（在主线程读配置）
+      string desc;
+      switch (id) {
+        case "clicker": desc = (Config.ClickerBtn == 0 ? "左键" : "右键") + " · 每 " + Config.ClickerMs + " ms"; break;
+        case "pager": desc = Tools.VkName(Config.PagerKey) + " · 每 " + Config.PagerSec + " 秒"; break;
+        case "repeat": desc = Tools.VkName(Config.RepeatKey) + " · 每 " + Config.RepeatMs + " ms（按住生效）"; break;
+        case "nosleep": desc = "屏幕保持常亮"; break;
+        case "recorder": desc = "录制中 · 按 F9 结束并生成脚本"; break;
+        case "picker": desc = "取色中 · 左键坐标 / 右键颜色 / Esc 取消"; break;
+        case "jiggle": desc = "每 " + Config.JiggleSec + " 秒轻挪鼠标 1 像素"; break;
+        case "ruler": desc = "标尺中 · 拖拽框选 / 右键复制 / Esc 取消"; break;
+        default: desc = ""; break;
+      }
+      RunDesc = desc;
+      ActiveId = id;
+      Phase = (id == "clicker" || id == "pager" || id == "lock") ? "countdown" : (id == "pomodoro" ? "work" : "running");
+      if (id == "clicker" || id == "pager" || id == "lock") Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMilliseconds(2500).Ticks);
+      if (id == "pomodoro") Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMinutes(Config.PomoWork).Ticks);
+      Thread t = new Thread(delegate () { Work(id, g); });
+      t.IsBackground = true;
+      t.Name = "tool-" + id;
+      _thread = t;
+      t.Start();
+      Raise();
+      Program.Log("Engine.Start " + id);
+    }
+
+    public static void StopAll() {
+      if (ActiveId != null) Program.Log("Engine.StopAll (was " + ActiveId + ")");
+      _stop = true;
+      Thread t = _thread;
+      // 取色器 / 标尺在 UI 线程上弹模态覆盖层，后台线程正等 UI 消息循环，不能久等
+      int joinMs = (ActiveId == "picker" || ActiveId == "ruler") ? 120 : 800;
+      if (t != null && t != Thread.CurrentThread) { try { t.Join(joinMs); } catch { } }
+      _thread = null;
+      Interlocked.Increment(ref _gen);
+      bool had = ActiveId != null;
+      ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
+      ActiveId = null; Phase = ""; RunDesc = "";
+      if (had) Raise();
+    }
+
+    static void Work(string id, int g) {
+      Native.timeBeginPeriod(1);
+      try {
+        switch (id) {
+          case "clicker": ClickerLoop(); break;
+          case "pager": PagerLoop(); break;
+          case "lock": LockLoop(); break;
+          case "repeat": RepeatLoop(); break;
+          case "nosleep": NoSleepLoop(); break;
+          case "pomodoro": PomodoroLoop(); break;
+          case "recorder": RecorderLoop(); break;
+          case "picker": PickerLoop(); break;
+          case "jiggle": JiggleLoop(); break;
+          case "ruler": RulerLoop(); break;
+        }
+      } finally {
+        Native.timeEndPeriod(1);
+        if (Volatile.Read(ref _gen) == g) {
+          ActiveId = null; Phase = ""; RunDesc = "";
+          Raise();
+        }
+      }
+    }
+
+    static bool Countdown() {
+      long dl = Interlocked.Read(ref _deadline);
+      while (!_stop && DateTime.UtcNow.Ticks < dl) Thread.Sleep(15);
+      if (_stop) return false;
+      Phase = "running";
+      Raise();
+      return true;
+    }
+
+    static void ClickerLoop() {
+      if (!Countdown()) return;
+      bool right = Config.ClickerBtn == 1;
+      int interval = Math.Max(5, Config.ClickerMs);
+      Stopwatch sw = Stopwatch.StartNew();
+      double next = 0;
+      while (!_stop) {
+        Native.TapMouse(right);
+        next += interval;
+        double wait = next - sw.Elapsed.TotalMilliseconds;
+        if (wait < 0) { next = sw.Elapsed.TotalMilliseconds; wait = 0; }
+        while (!_stop && wait > 0) {
+          int sl = wait > 4 ? 4 : (int)Math.Ceiling(wait);
+          Thread.Sleep(sl);
+          wait = next - sw.Elapsed.TotalMilliseconds;
+        }
+      }
+    }
+
+    static void PagerLoop() {
+      if (!Countdown()) return;
+      int vk = Config.PagerKey;
+      int interval = Math.Max(1, Config.PagerSec) * 1000;
+      Stopwatch sw = Stopwatch.StartNew();
+      double next = 0;
+      while (!_stop) {
+        Native.TapKey(vk);
+        next += interval;
+        double wait = next - sw.Elapsed.TotalMilliseconds;
+        if (wait < 0) { next = sw.Elapsed.TotalMilliseconds; wait = 0; }
+        while (!_stop && wait > 0) {
+          int sl = wait > 50 ? 50 : (int)Math.Ceiling(wait);
+          Thread.Sleep(sl);
+          wait = next - sw.Elapsed.TotalMilliseconds;
+        }
+      }
+    }
+
+    static void LockLoop() {
+      if (!Countdown()) return;
+      Native.LockWorkStation();
+    }
+
+    static void RepeatLoop() {
+      int vk = Config.RepeatKey;
+      int interval = Math.Max(10, Config.RepeatMs);
+      Stopwatch sw = Stopwatch.StartNew();
+      double last = -100000;
+      while (!_stop) {
+        bool down = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (down && sw.Elapsed.TotalMilliseconds - last >= interval) {
+          Native.TapKey(vk);
+          last = sw.Elapsed.TotalMilliseconds;
+        }
+        Thread.Sleep(5);
+      }
+    }
+
+    static void NoSleepLoop() {
+      while (!_stop) {
+        Native.SetThreadExecutionState(0x80000000u | 0x00000001u | 0x00000002u);
+        for (int i = 0; i < 60 && !_stop; i++) Thread.Sleep(500);
+      }
+      Native.SetThreadExecutionState(0x80000000u);
+    }
+
+    static void PomodoroLoop() {
+      int workMin = Math.Max(1, Config.PomoWork);
+      int breakMin = Math.Max(1, Config.PomoBreak);
+      bool isWork = true;
+      Phase = "work";
+      Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMinutes(workMin).Ticks);
+      Raise();
+      while (!_stop) {
+        if (DateTime.UtcNow.Ticks >= Interlocked.Read(ref _deadline)) {
+          Action<string, string, Color, int> n = Notice;
+          if (isWork) {
+            isWork = false;
+            Phase = "break";
+            Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMinutes(breakMin).Ticks);
+            if (n != null) n("该休息一下了", "你已连续专注 " + workMin + " 分钟。\r\n起身活动、远眺 " + breakMin + " 分钟吧。", Hex("#E86A78"), 20);
+          } else {
+            isWork = true;
+            Phase = "work";
+            Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMinutes(workMin).Ticks);
+            if (n != null) n("休息结束", "休息 " + breakMin + " 分钟完毕，继续专注下一轮。", Hex("#45C79B"), 10);
+          }
+          Raise();
+        }
+        Thread.Sleep(120);
+      }
+    }
+
+    static void JiggleLoop() {
+      int interval = Math.Max(10, Config.JiggleSec) * 1000;
+      Stopwatch sw = Stopwatch.StartNew();
+      double next = interval;
+      while (!_stop) {
+        double wait = next - sw.Elapsed.TotalMilliseconds;
+        if (wait > 0) {
+          Thread.Sleep(wait > 100 ? 100 : (int)Math.Ceiling(wait));
+          continue;
+        }
+        // 用户正在按鼠标键时不挪动，避免干扰拖拽 / 选择
+        bool down = (Native.GetAsyncKeyState(1) & 0x8000) != 0 || (Native.GetAsyncKeyState(2) & 0x8000) != 0;
+        if (!down) {
+          int x, y; CursorPos(out x, out y);
+          if (Native.SetCursorPos(x + 1, y)) {
+            Thread.Sleep(60);
+            int nx, ny; CursorPos(out nx, out ny);
+            if (nx == x + 1 && ny == y) Native.SetCursorPos(x, y);
+          }
+        }
+        next += interval;
+        if (next < sw.Elapsed.TotalMilliseconds) next = sw.Elapsed.TotalMilliseconds + interval;
+      }
+    }
+
+    static void RulerLoop() {
+      RulerResult res = null;
+      try {
+        Application app = Application.Current;
+        if (app != null) {
+          Func<RulerResult> fn = delegate { return ScreenRuler.Measure(delegate { return _stop; }); };
+          object o = app.Dispatcher.Invoke((Delegate)fn);
+          res = o as RulerResult;
+        }
+      } catch (Exception ex) { Program.Log("RulerLoop err: " + ex.Message); }
+      if (res != null && res.Copied) {
+        Action<string, string, Color, int> n = Notice;
+        if (n != null) n("已复制尺寸", res.Text + " px\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+      }
+    }
+
+    static void PickerLoop() {
+      PickResult res = null;
+      try {
+        Application app = Application.Current;
+        if (app != null) {
+          Func<PickResult> fn = delegate { return ScreenPicker.Pick(delegate { return _stop; }); };
+          object o = app.Dispatcher.Invoke((Delegate)fn);
+          res = o as PickResult;
+        }
+      } catch (Exception ex) { Program.Log("PickerLoop err: " + ex.Message); }
+      if (res != null && res.Copied) {
+        Action<string, string, Color, int> n = Notice;
+        if (n != null) n("已复制" + res.Kind, res.Message + "\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+      }
+    }
+
+    static void RecorderLoop() {
+      PendingRecorderEmpty = null;
+      PendingRecorderPath = null;
+      MacroSession sess = new MacroSession();
+      bool[] prev = new bool[256];
+      for (int vk = 7; vk < 255; vk++) prev[vk] = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+      bool prevL = (Native.GetAsyncKeyState(1) & 0x8000) != 0;
+      bool prevR = (Native.GetAsyncKeyState(2) & 0x8000) != 0;
+      try {
+        while (!_stop) {
+          for (int vk = 7; vk < 255; vk++) {
+            if (vk >= 160 && vk <= 165) continue;                  // 左右修饰键统一由 16/17/18 记录，避免重复
+            bool down = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
+            if (down == prev[vk]) continue;
+            prev[vk] = down;
+            if (vk == 0x77 || vk == 0x78 || vk == 0x7B) continue;   // 忽略 F8 / F9 / F12 控制键
+            if (down) sess.KeyDown(vk); else sess.KeyUp(vk);
+          }
+          bool l = (Native.GetAsyncKeyState(1) & 0x8000) != 0;
+          if (l != prevL) {
+            prevL = l;
+            if (l) { int x, y; CursorPos(out x, out y); sess.LeftClick(x, y); }
+          }
+          bool r = (Native.GetAsyncKeyState(2) & 0x8000) != 0;
+          if (r != prevR) {
+            prevR = r;
+            if (r) { int x, y; CursorPos(out x, out y); sess.RightClick(x, y); }
+          }
+          Thread.Sleep(4);
+        }
+      } finally {
+        try {
+          if (sess.ActionCount == 0) {
+            PendingRecorderEmpty = "1";
+          } else {
+            string dir = !string.IsNullOrEmpty(RecorderDir) ? RecorderDir : Path.Combine(Application.Current != null && Application.Current.MainWindow != null ? Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName) : ".", "脚本库");
+            PendingRecorderSteps = sess.ActionCount;
+            PendingRecorderPath = MacroSession.SaveScript(dir, sess);
+          }
+        } catch (Exception ex) {
+          Program.Log("Recorder save err: " + ex.Message);
+          PendingRecorderEmpty = "保存失败：" + ex.Message;
+        }
+      }
+    }
+
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
+    static void CursorPos(out int x, out int y) {
+      POINT p; GetCursorPos(out p); x = p.X; y = p.Y;
+    }
+
+    static Color Hex(string h) { return (Color)ColorConverter.ConvertFromString(h); }
+  }
+
+  /// <summary>内置工具元数据与按键名称表。</summary>
+  public static class Tools {
+    public class Def { public string Id, Name, Desc, Glyph; public Color Accent; }
+    public static readonly Def[] All = new Def[] {
+      new Def { Id="clicker",  Name="连点器 Pro",     Desc="左键 / 右键疯狂连点，间隔精确到毫秒", Glyph="mouse-pointer-click", Accent=Theme.ToolAccent[0] },
+      new Def { Id="pager",    Name="自动翻页阅读器", Desc="定时替按翻页键，看文档、小说不用手",   Glyph="book-open-text", Accent=Theme.ToolAccent[1] },
+      new Def { Id="repeat",   Name="键盘连发器",     Desc="按住某个键即自动连发，无需狂敲",       Glyph="repeat-2", Accent=Theme.ToolAccent[2] },
+      new Def { Id="nosleep",  Name="防休眠助手",     Desc="保持屏幕常亮，下载、挂机不再锁屏",     Glyph="sun-medium", Accent=Theme.ToolAccent[3] },
+      new Def { Id="pomodoro", Name="番茄钟休息提醒", Desc="专注计时 + 到点弹窗提醒，劳逸结合",     Glyph="timer", Accent=Theme.ToolAccent[4] },
+      new Def { Id="lock",     Name="一键锁屏",       Desc="3 秒倒计时后立即锁屏，离开随手按",     Glyph="lock-keyhole", Accent=Theme.ToolAccent[5] },
+      new Def { Id="recorder", Name="宏录制器",       Desc="录制鼠标点击与键盘按键，自动生成可编辑 Q 脚本", Glyph="circle-dot", Accent=Theme.ToolAccent[6] },
+      new Def { Id="picker",   Name="屏幕取色器",     Desc="全屏取色与坐标拾取，左键坐标 / 右键色值", Glyph="pipette", Accent=Theme.ToolAccent[7] },
+      new Def { Id="jiggle",   Name="鼠标防挂机",     Desc="每隔几十秒轻挪鼠标 1 像素，挂机、开会不掉线", Glyph="mouse", Accent=Theme.ToolAccent[8] },
+      new Def { Id="ruler",    Name="屏幕标尺",       Desc="拖拽框选屏幕区域，测像素尺寸并复制结果", Glyph="ruler", Accent=Theme.ToolAccent[9] }
+    };
+
+    public static Def Get(string id) {
+      foreach (Def d in All) if (d.Id == id) return d;
+      return null;
+    }
+    public static string Name(string id) { Def d = Get(id); return d == null ? id : d.Name; }
+    public static Color AccentOf(string id) { Def d = Get(id); return d == null ? Theme.ToolAccent[0] : d.Accent; }
+
+    public static string VkName(int vk) {
+      switch (vk) {
+        case 0x22: return "PageDown";
+        case 0x21: return "PageUp";
+        case 0x28: return "↓";
+        case 0x26: return "↑";
+        case 0x20: return "空格";
+        case 0x0D: return "回车";
+      }
+      if (vk >= 0x30 && vk <= 0x5A) return ((char)vk).ToString();
+      return "VK" + vk;
+    }
+  }
+}

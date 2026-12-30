@@ -1,6 +1,4 @@
-*.exe
 *.pdb
 *.user
 .vs/
-源码/现代界面/app.ico
 备份/

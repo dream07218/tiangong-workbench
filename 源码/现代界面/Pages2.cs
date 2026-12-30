@@ -1,0 +1,395 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+
+namespace QmModern {
+  #region 脚本库
+  public class LibraryPage : IPage {
+    MainWindow _win;
+    StackPanel _listPanel;
+    TextBox _search;
+    TextBlock _summary;
+    FrameworkElement _right, _body;
+    List<ScriptItem> _items;
+    List<Border> _rows = new List<Border>();
+    Dictionary<string, Border> _rowByName = new Dictionary<string, Border>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, Button> _runByName = new Dictionary<string, Button>(StringComparer.OrdinalIgnoreCase);
+    string _dir;
+
+    public LibraryPage(MainWindow win) {
+      _win = win;
+      _dir = win.ScriptDir;
+      // 搜索框
+      Grid sb = new Grid(); sb.Width = 230; sb.VerticalAlignment = VerticalAlignment.Center;
+      _search = new TextBox();
+      _search.Style = (Style)Application.Current.FindResource("Input");
+      _search.Padding = new Thickness(32, 7, 10, 7);
+      _search.TextChanged += delegate { ApplyFilter(); };
+      FrameworkElement ic = Ui.Icon("search", 13, Theme.Text3);
+      ic.HorizontalAlignment = HorizontalAlignment.Left; ic.Margin = new Thickness(11, 0, 0, 0); ic.IsHitTestVisible = false;
+      sb.Children.Add(_search); sb.Children.Add(ic);
+      _right = sb;
+
+      Grid root = new Grid();
+      root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+      root.RowDefinitions.Add(new RowDefinition());
+
+      Grid bar = new Grid(); bar.Margin = new Thickness(0, 0, 0, 12);
+      bar.ColumnDefinitions.Add(new ColumnDefinition());
+      bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      _summary = Ui.Mono("", 11, Theme.Text3, false);
+      _summary.VerticalAlignment = VerticalAlignment.Center;
+      _summary.TextTrimming = TextTrimming.None;
+      Button refresh = Ui.Small(Ui.SubtleBtn("重新扫描", delegate { Reload(); }), 12, new Thickness(12, 5, 12, 5));
+      refresh.Margin = new Thickness(8, 0, 0, 0);
+      Button create = Ui.Small(Ui.PrimaryBtn("＋ 新建脚本", delegate { NewScript(); }), 12, new Thickness(12, 5, 12, 5));
+      Ui.Place(bar, _summary, 0, 0); Ui.Place(bar, refresh, 1, 0); Ui.Place(bar, create, 2, 0);
+
+      _listPanel = new StackPanel();
+      ScrollViewer sv = new ScrollViewer();
+      sv.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+      sv.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+      sv.Content = _listPanel;
+      sv.Padding = new Thickness(0, 0, 6, 0);
+
+      Ui.Place(root, bar, 0, 0); Ui.Place(root, sv, 0, 1);
+      _body = root;
+      Reload();
+    }
+
+    public string Title { get { return "脚本库"; } }
+    public string Subtitle { get { return "扫描「脚本库」目录中的 .Q 脚本：全部由内置 Q 语言解释器运行，点一下即可编辑、新建或删除。"; } }
+    public FrameworkElement RightHeader { get { return _right; } }
+    public FrameworkElement Body { get { return _body; } }
+    public void OnShow() { }
+
+    public void Reload() {
+      _items = ScriptLib.Scan(_dir);
+      _listPanel.Children.Clear();
+      _rows.Clear();
+      _rowByName.Clear();
+      _runByName.Clear();
+      foreach (ScriptItem it in _items) {
+        Border row = BuildRow(it);
+        _rows.Add(row);
+        _listPanel.Children.Add(row);
+        _rowByName[it.Name] = row;
+      }
+      UpdateSummary();
+      ApplyFilter();
+      SyncEngine();
+    }
+
+    void UpdateSummary() {
+      if (_items == null) return;
+      int builtin = 0, enabled = 0;
+      foreach (ScriptItem x in _items) { if (x.Builtin) builtin++; if (x.Enabled) enabled++; }
+      string q = _search.Text == null ? "" : _search.Text.Trim();
+      _summary.Text = "共 " + _items.Count + " 个 Q 语言脚本" +
+        (enabled > 0 ? " · " + enabled + " 个启用了启动热键" : "") + (q.Length > 0 ? " · 搜索「" + q + "」" : "");
+    }
+
+    Border BuildRow(ScriptItem it) {
+      Border row = new Border();
+      row.Background = Theme.Bg1; row.BorderBrush = Theme.Border1; row.BorderThickness = new Thickness(1);
+      row.CornerRadius = new CornerRadius(12); row.Padding = new Thickness(16, 12, 14, 12);
+      row.Margin = new Thickness(0, 0, 0, 8);
+      row.Tag = it;
+      row.Cursor = Cursors.Hand;
+
+      Grid g = new Grid();
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      g.ColumnDefinitions.Add(new ColumnDefinition());
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+      g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+      Border tile = Ui.Tile(it.Glyph, it.Accent, 38, 17);
+      tile.VerticalAlignment = VerticalAlignment.Center;
+
+      StackPanel tx = new StackPanel(); tx.Margin = new Thickness(14, 0, 12, 0); tx.VerticalAlignment = VerticalAlignment.Center;
+      StackPanel nameRow = new StackPanel(); nameRow.Orientation = Orientation.Horizontal; nameRow.VerticalAlignment = VerticalAlignment.Center;
+      TextBlock nm = Ui.Serif(it.Name, 15, Theme.Text1, true);
+      nm.TextTrimming = TextTrimming.None;
+      nameRow.Children.Add(nm);
+      if (it.Enabled) {
+        Border eb = Ui.Pill("启动 " + QScriptDoc.VkToName(it.BeginHotkey), Theme.Success, Ui.Alpha(Theme.Success.Color, 0.16));
+        eb.Margin = new Thickness(8, 0, 0, 0);
+        eb.VerticalAlignment = VerticalAlignment.Center;
+        nameRow.Children.Add(eb);
+      }
+      TextBlock ds = Ui.Text(it.Desc, 11.5, Theme.Text2);
+      ds.Margin = new Thickness(0, 3, 0, 0);
+      tx.Children.Add(nameRow); tx.Children.Add(ds);
+
+      Border hot = Ui.KeyCap(it.HotkeyText);
+      hot.Margin = new Thickness(0, 0, 10, 0);
+      Border badge;
+      if (it.Builtin) badge = Ui.Pill("原生工具", Theme.Accent, Theme.AccentSoft);
+      else badge = Ui.Pill("Q 语言", Theme.Text2, Theme.Bg2);
+      badge.Margin = new Thickness(0, 0, 10, 0);
+
+      Button edit = Ui.Small(Ui.SubtleBtn("编辑", delegate { _win.ShowEditor(it); }), 12, new Thickness(13, 6, 13, 6));
+      edit.VerticalAlignment = VerticalAlignment.Center;
+      edit.Margin = new Thickness(0, 0, 8, 0);
+
+      Button run = Ui.Small(Ui.SubtleBtn("运行", null), 12.5, new Thickness(15, 6, 15, 6));
+      run.Foreground = Theme.Accent; run.BorderBrush = Theme.Accent; run.FontWeight = FontWeights.SemiBold;
+      run.VerticalAlignment = VerticalAlignment.Center;
+      ScriptItem captured = it;
+      run.Click += delegate { RunOrStop(captured); };
+
+      Ui.Place(g, tile, 0, 0); Ui.Place(g, tx, 1, 0); Ui.Place(g, hot, 2, 0); Ui.Place(g, badge, 3, 0);
+      Ui.Place(g, edit, 4, 0); Ui.Place(g, run, 5, 0);
+      row.Child = g;
+      _runByName[it.Name] = run;
+
+      row.MouseEnter += delegate { if (!IsRunning(it.Name)) row.Background = Theme.Bg2; };
+      row.MouseLeave += delegate { if (!IsRunning(it.Name)) row.Background = Theme.Bg1; };
+      row.MouseLeftButtonDown += delegate { _win.ShowEditor(it); };
+      return row;
+    }
+
+    bool IsRunning(string name) {
+      return Engine.ActiveId == "qscript" && string.Equals(Engine.ActiveScriptName, name, StringComparison.OrdinalIgnoreCase);
+    }
+
+    void RunOrStop(ScriptItem it) {
+      if (IsRunning(it.Name)) { Engine.StopAll(); return; }
+      if (it.Builtin) _win.StartToolFromLibrary(it.ToolId);
+      else _win.RunScriptFile(it.FilePath);
+    }
+
+    public void SyncEngine() {
+      if (_rows == null) return;
+      foreach (ScriptItem it in _items) {
+        Border row; Button run;
+        if (!_rowByName.TryGetValue(it.Name, out row) || !_runByName.TryGetValue(it.Name, out run)) continue;
+        bool running = IsRunning(it.Name);
+        run.Content = running ? "■ 停止" : "运行";
+        run.Background = running ? Theme.Accent : Theme.Bg2;
+        run.Foreground = running ? Theme.AccentText : Theme.Accent;
+        run.BorderBrush = Theme.Accent;
+        row.Background = running ? Ui.Alpha(Theme.Accent.Color, 0.09) : Theme.Bg1;
+        row.BorderBrush = running ? Theme.Accent : Theme.Border1;
+      }
+    }
+
+    void NewScript() {
+      try {
+        Directory.CreateDirectory(_dir);
+        string baseName = "新脚本";
+        string name = baseName; int n = 1;
+        while (File.Exists(Path.Combine(_dir, name + ".Q"))) { n++; name = baseName + n; }
+        string path = Path.Combine(_dir, name + ".Q");
+        QScriptDoc doc = new QScriptDoc();
+        doc.FilePath = path;
+        doc.Header.AddRange(new string[] {
+          "[General]",
+          "Description=新建的 Q 语言脚本",
+          "SyntaxVersion=2",
+          "BeginHotkey=121",
+          "StopHotkey=123",
+          "MacroID=" + Guid.NewGuid().ToString("N").Substring(0, 8).ToUpperInvariant(),
+          "Author=",
+          "Enable=0",
+          "[Repeat]",
+          "Type=0",
+          "Number=1",
+          "[SetupUI]",
+          "Type=2",
+          "QUI=",
+          "[Relative]",
+          "SetupCfg=",
+          "[Comment]"
+        });
+        doc.CodeLines.AddRange(new string[] {
+          "// 在这里编写 Q 语言脚本，例如：",
+          "// MoveTo 200, 200",
+          "// LeftClick 1",
+          "// Delay 500",
+          ""
+        });
+        doc.ApplyPropsToHeader();
+        doc.Save();
+        Reload();
+        ScriptItem created = null;
+        foreach (ScriptItem it in _items) if (string.Equals(it.FilePath, path, StringComparison.OrdinalIgnoreCase)) created = it;
+        if (created == null) { created = new ScriptItem(); created.FilePath = path; created.Name = name; }
+        _win.ShowEditor(created);
+      } catch (Exception ex) {
+        QDialogs.Message("新建脚本失败：" + ex.Message);
+      }
+    }
+
+    void ApplyFilter() {
+      if (_rows == null) return;
+      string q = _search.Text == null ? "" : _search.Text.Trim();
+      foreach (Border r in _rows) {
+        ScriptItem it = (ScriptItem)r.Tag;
+        bool show = q.Length == 0 || it.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 || it.Desc.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0;
+        r.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+      }
+      UpdateSummary();
+    }
+  }
+  #endregion
+
+  #region 设置
+  public class SettingsPage : IPage {
+    MainWindow _win;
+    TextBlock _stats;
+    Border _themeDark, _themeLight;
+    ScrollViewer _body;
+
+    public SettingsPage(MainWindow win) {
+      _win = win;
+      StackPanel stack = new StackPanel();
+      stack.MaxWidth = 760; stack.HorizontalAlignment = HorizontalAlignment.Left;
+
+      // 外观
+      Border card1 = Card("外观主题", "深色 / 浅色一键切换，选择会被记住。");
+      Grid tg = new Grid(); tg.ColumnDefinitions.Add(new ColumnDefinition()); tg.ColumnDefinitions.Add(new ColumnDefinition());
+      _themeDark = ThemeOption("深色", "适合夜间与游戏场景", "moon", delegate { _win.SetTheme(true); });
+      _themeLight = ThemeOption("浅色", "清爽明亮，白天更舒服", "sun", delegate { _win.SetTheme(false); });
+      _themeDark.Margin = new Thickness(0, 0, 10, 0);
+      Ui.Place(tg, _themeDark, 0, 0); Ui.Place(tg, _themeLight, 1, 0);
+      Append(card1, tg);
+      Button custom = Ui.Small(Ui.SubtleBtn("打开「界面定制」：主题色 / 底纹 / 品牌字样 / 侧栏宽度 →", delegate { _win.ShowPage("appearance", true); }), 12, new Thickness(12, 6, 12, 6));
+      custom.HorizontalAlignment = HorizontalAlignment.Left;
+      custom.Margin = new Thickness(0, 12, 0, 0);
+      Append(card1, custom);
+      stack.Children.Add(card1);
+
+      // 快捷键
+      Border card2 = Card("全局快捷键", "即使窗口最小化或切到别的程序也生效。");
+      StackPanel hot = new StackPanel();
+      hot.Children.Add(HotRow("F8", "启动 / 停止当前选中的原生工具"));
+      hot.Children.Add(HotRow("F9", "立即停止全部运行中的工具与脚本"));
+      TextBlock note = Ui.Text("每个脚本还可以在编辑页里单独设置「启动热键」与「停止热键」（F1–F12）：打开「启用启动热键」开关后，按键即可直接运行该脚本。", 12, Theme.Text3);
+      note.TextWrapping = TextWrapping.Wrap; note.TextTrimming = TextTrimming.None; note.LineHeight = 19; note.Margin = new Thickness(0, 8, 0, 0);
+      hot.Children.Add(note);
+      Append(card2, hot);
+      stack.Children.Add(card2);
+
+      // 脚本引擎
+      Border card3 = Card("脚本引擎", "Q 语言解释器已内置：脚本编辑、运行与脚本管理无需再启动旧版程序。");
+      StackPanel eng = new StackPanel();
+      _stats = Ui.Text("", 12.5, Theme.Text1);
+      _stats.TextWrapping = TextWrapping.Wrap; _stats.TextTrimming = TextTrimming.None; _stats.LineHeight = 21;
+      _stats.Margin = new Thickness(0, 0, 0, 12);
+      StackPanel btns = new StackPanel(); btns.Orientation = Orientation.Horizontal;
+      Button od = Ui.Small(Ui.PrimaryBtn("打开脚本目录", delegate { _win.OpenScriptFolder(); }), 13, new Thickness(14, 8, 14, 8));
+      btns.Children.Add(od);
+      TextBlock tip = Ui.Text("内置 Q 语言解释器支持 UserVar 参数、If/For/Do/While/Select Case/Sub、键鼠模拟、弹窗与输入框、剪贴板读写（GetClipboard / SetClipboard）、Replace() 字符串替换、WScript.Shell 等常用指令。", 12, Theme.Text3);
+      tip.TextWrapping = TextWrapping.Wrap; tip.TextTrimming = TextTrimming.None; tip.LineHeight = 19; tip.Margin = new Thickness(0, 12, 0, 0);
+      eng.Children.Add(_stats); eng.Children.Add(btns); eng.Children.Add(tip);
+      Append(card3, eng);
+      stack.Children.Add(card3);
+
+      // 数据
+      Border card4 = Card("数据与目录", "主题与工具参数保存在 %APPDATA%\\TianGong\\config.ini；脚本库位于程序目录下的「脚本库」文件夹。");
+      StackPanel data = new StackPanel(); data.Orientation = Orientation.Horizontal;
+      data.Children.Add(Ui.SubtleBtn("打开程序目录", delegate { _win.OpenFolder(); }));
+      Button od2 = Ui.Small(Ui.SubtleBtn("打开脚本目录", delegate { _win.OpenScriptFolder(); }), 13, new Thickness(14, 8, 14, 8));
+      od2.Margin = new Thickness(10, 0, 0, 0);
+      data.Children.Add(od2);
+      Append(card4, data);
+      stack.Children.Add(card4);
+
+      // 关于
+      Border card5 = Card("关于", "天工工作台 v4.0 · 夜穹鎏金 —— 10 个原生工具（连点器、翻页、连发、防休眠、番茄钟、锁屏、宏录制器、屏幕取色器、鼠标防挂机、屏幕标尺）+ 内置 Q 语言解释器与脚本编辑器，支持界面配色 / 底纹 / 品牌字样 / 侧栏宽度的个性化定制。界面图标取自 GitHub 开源项目 Lucide（ISC License），标题采用 Noto Serif SC，正文采用微软雅黑 UI，数字采用 Cascadia Mono。旧版可视化界面已退役，原版 exe 备份保存在程序目录的「备份」里，仅供留念。");
+      Append(card5, new StackPanel());
+      card5.Margin = new Thickness(0, 0, 0, 20);
+      stack.Children.Add(card5);
+
+      _body = new ScrollViewer();
+      _body.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+      _body.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+      _body.Content = stack;
+      _body.Padding = new Thickness(0, 0, 6, 0);
+    }
+
+    public string Title { get { return "设置"; } }
+    public string Subtitle { get { return "外观、界面定制、快捷键、脚本引擎与数据目录。"; } }
+    public FrameworkElement RightHeader { get { return null; } }
+    public FrameworkElement Body { get { return _body; } }
+    public void OnShow() { SyncTheme(); SyncStats(); }
+
+    public void SyncTheme() {
+      _themeDark.BorderBrush = Theme.IsDark ? Theme.Accent : Theme.Border1;
+      _themeLight.BorderBrush = !Theme.IsDark ? Theme.Accent : Theme.Border1;
+      _themeDark.BorderThickness = new Thickness(Theme.IsDark ? 1.5 : 1);
+      _themeLight.BorderThickness = new Thickness(!Theme.IsDark ? 1.5 : 1);
+      _themeDark.Background = Theme.IsDark ? Theme.AccentSoft : Theme.Bg2;
+      _themeLight.Background = !Theme.IsDark ? Theme.AccentSoft : Theme.Bg2;
+    }
+
+    public void SyncStats() {
+      if (_stats == null) return;
+      int total = 0, enabled = 0;
+      try {
+        string dir = _win.ScriptDir;
+        if (Directory.Exists(dir)) {
+          foreach (string f in Directory.GetFiles(dir, "*.Q")) {
+            total++;
+            try { if (QScriptDoc.Load(f).Enabled) enabled++; } catch { }
+          }
+        }
+      } catch { }
+      _stats.Text = "· 内置 Q 语言解释器：就绪（" + QInterpreter.SupportedCommands.Length + " 类指令可用）\n" +
+        "· 原生工具：" + Tools.All.Length + " 个（连点器 / 翻页 / 连发 / 防休眠 / 番茄钟 / 锁屏 / 宏录制 / 取色器 / 防挂机 / 标尺）\n" +
+        "· 脚本库：" + total + " 个脚本" + (enabled > 0 ? "，其中 " + enabled + " 个已启用启动热键" : "");
+      _stats.Foreground = Theme.Text1;
+    }
+
+    static Border Card(string title, string sub) {
+      Border b = new Border();
+      b.Background = Theme.Bg1; b.BorderBrush = Theme.Border1; b.BorderThickness = new Thickness(1);
+      b.CornerRadius = new CornerRadius(14); b.Padding = new Thickness(20, 17, 20, 18);
+      b.Margin = new Thickness(0, 0, 0, 12);
+      StackPanel sp = new StackPanel();
+      TextBlock t = Ui.Serif(title, 15.5, Theme.Text1, true);
+      TextBlock s = Ui.Text(sub, 11.5, Theme.Text2);
+      s.TextWrapping = TextWrapping.Wrap; s.TextTrimming = TextTrimming.None; s.LineHeight = 18; s.Margin = new Thickness(0, 4, 0, 14);
+      sp.Children.Add(t); sp.Children.Add(s);
+      b.Child = sp;
+      return b;
+    }
+    static void Append(Border card, UIElement content) {
+      StackPanel sp = (StackPanel)card.Child;
+      sp.Children.Add(content);
+    }
+    static Border ThemeOption(string name, string desc, string glyph, RoutedEventHandler click) {
+      Border b = new Border();
+      b.CornerRadius = new CornerRadius(12); b.BorderThickness = new Thickness(1);
+      b.Padding = new Thickness(15, 12, 15, 12); b.Cursor = Cursors.Hand;
+      b.Background = Theme.Bg2; b.BorderBrush = Theme.Border1;
+      StackPanel row = new StackPanel(); row.Orientation = Orientation.Horizontal;
+      Border tile = Ui.Tile(glyph, Theme.Accent.Color, 34, 17);
+      StackPanel tx = new StackPanel(); tx.Margin = new Thickness(11, 0, 0, 0); tx.VerticalAlignment = VerticalAlignment.Center;
+      tx.Children.Add(Ui.Serif(name, 14.5, Theme.Text1, true));
+      tx.Children.Add(Ui.Text(desc, 11, Theme.Text2));
+      row.Children.Add(tile); row.Children.Add(tx);
+      b.Child = row;
+      b.MouseLeftButtonDown += delegate { click(b, null); };
+      return b;
+    }
+    static FrameworkElement HotRow(string key, string text) {
+      StackPanel sp = new StackPanel(); sp.Orientation = Orientation.Horizontal; sp.Margin = new Thickness(0, 0, 0, 8);
+      Border cap = Ui.KeyCap(key); cap.MinWidth = 40;
+      TextBlock t = Ui.Text(text, 12.5, Theme.Text1); t.Margin = new Thickness(10, 0, 0, 0); t.TextTrimming = TextTrimming.None;
+      sp.Children.Add(cap); sp.Children.Add(t);
+      return sp;
+    }
+  }
+  #endregion
+}

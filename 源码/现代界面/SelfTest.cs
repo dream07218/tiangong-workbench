@@ -1,0 +1,376 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+namespace QmModern {
+  /// <summary>内置自测：不触碰真实键鼠，用 Mock 宿主验证解释器 / 文件模型 / 引擎生命周期。</summary>
+  public static class SelfTest {
+    static StringBuilder _r;
+    static int _pass, _fail;
+    static string _dir;
+
+    static void Check(string name, bool ok, string detail) {
+      if (ok) _pass++; else _fail++;
+      string line = (ok ? "PASS" : "FAIL") + " | " + name + (string.IsNullOrEmpty(detail) ? "" : " | " + detail);
+      _r.AppendLine(line);
+      try { if (_outPath != null) File.AppendAllText(_outPath, line + "\r\n", new UTF8Encoding(false)); } catch { }
+    }
+    static string _outPath;
+
+    static string RunMock(string file, MockScriptHost host, int maxSteps, int maxRounds) {
+      try {
+        QScriptDoc doc = QScriptDoc.Load(file);
+        QInterpreter it = new QInterpreter(doc, host);
+        it.MaxSteps = maxSteps;
+        it.MaxRounds = maxRounds;
+        it.Run();
+        return "OK";
+      } catch (QTestLimitException) { return "LIMIT"; }
+      catch (QEndScriptException) { return "OK"; }
+      catch (QError e) { return "ERR:" + e.Line + ":" + e.Message; }
+      catch (Exception ex) { return "EX:" + ex.Message; }
+    }
+
+    static string JoinActs(MockScriptHost h, int max) {
+      int n = Math.Min(max, h.Acts.Count);
+      StringBuilder sb = new StringBuilder();
+      for (int i = 0; i < n; i++) { if (i > 0) sb.Append(" ; "); sb.Append(h.Acts[i]); }
+      return sb.ToString();
+    }
+
+    static bool HasAct(MockScriptHost h, string prefix) {
+      foreach (string a in h.Acts) if (a.StartsWith(prefix, StringComparison.Ordinal)) return true;
+      return false;
+    }
+
+    static int CountAct(MockScriptHost h, string prefix) {
+      int n = 0;
+      foreach (string a in h.Acts) if (a.StartsWith(prefix, StringComparison.Ordinal)) n++;
+      return n;
+    }
+
+    public static int Run(string outPath, string scriptDir) {
+      _r = new StringBuilder();
+      _pass = 0; _fail = 0;
+      _dir = scriptDir;
+      _outPath = outPath;
+      try { File.WriteAllText(outPath, "自测开始 " + DateTime.Now.ToString("HH:mm:ss") + "\r\n", new UTF8Encoding(false)); } catch { }
+      _r.AppendLine("天工工作台 · 夜穹鎏金 v4.0 自测报告 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+      _r.AppendLine("脚本目录: " + _dir);
+      _r.AppendLine(new string('-', 60));
+
+      // 1. 编译全部脚本
+      try {
+        List<string> all = new List<string>();
+        if (Directory.Exists(_dir)) {
+          all.AddRange(Directory.GetFiles(_dir, "*.Q"));
+          foreach (string sub in new string[] { "网页", "自动备份" }) {
+            string sd = Path.Combine(_dir, sub);
+            if (Directory.Exists(sd)) all.AddRange(Directory.GetFiles(sd, "*.Q"));
+          }
+        }
+        int okCount = 0; List<string> bad = new List<string>();
+        foreach (string f in all) {
+          try {
+            File.AppendAllText(_outPath, "  编译 " + Path.GetFileName(f) + "\r\n", new UTF8Encoding(false));
+            QScriptDoc doc = QScriptDoc.Load(f);
+            new QInterpreter(doc, new MockScriptHost());
+            okCount++;
+          } catch (Exception ex) { bad.Add(Path.GetFileName(f) + ": " + ex.Message); }
+        }
+        Check("编译全部 .Q 脚本 (" + all.Count + " 个)", all.Count >= 15 && bad.Count == 0, bad.Count == 0 ? okCount + " 个通过" : string.Join(" / ", bad.ToArray()));
+      } catch (Exception ex) { Check("编译全部 .Q 脚本", false, ex.Message); }
+
+      // 2. 逐脚本执行
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "鼠标左键连点器.Q"), h, 0, 1);
+        Check("执行 鼠标左键连点器", st == "OK" && JoinActs(h, 5) == "LeftClick:1 ; Delay:20", st + " :: " + JoinActs(h, 5));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "我的脚本1.Q"), h, 200, 1);
+        string exp = "MoveTo:1155,302 ; LeftClick:1 ; Delay:42000 ; MoveTo:1239,305 ; LeftClick:1 ; Delay:500 ; MoveTo:1155,302";
+        Check("执行 我的脚本1（循环+冒号语句）", st == "LIMIT" && JoinActs(h, 7) == exp, st + " :: " + JoinActs(h, 7));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "连点器Pro.Q"), h, 400, 1);
+        Check("执行 连点器Pro（UserVar DropList+If）", st == "LIMIT" && JoinActs(h, 4) == "LeftClick:1 ; Delay:50 ; LeftClick:1 ; Delay:50", st + " :: " + JoinActs(h, 4));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "自动翻页阅读器.Q"), h, 400, 1);
+        Check("执行 自动翻页阅读器（ElseIf）", st == "LIMIT" && JoinActs(h, 2) == "KeyPress:34x1 ; Delay:5000", st + " :: " + JoinActs(h, 2));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "键盘连发器.Q"), h, 400, 1);
+        Check("执行 键盘连发器", st == "LIMIT" && JoinActs(h, 2) == "KeyPress:32x1 ; Delay:100", st + " :: " + JoinActs(h, 2));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "防休眠助手.Q"), h, 400, 1);
+        Check("执行 防休眠助手（KeyPress 135）", st == "LIMIT" && JoinActs(h, 2) == "KeyPress:135x1 ; Delay:60000", st + " :: " + JoinActs(h, 2));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "番茄钟休息提醒.Q"), h, 4000, 1);
+        bool hasMsg = false;
+        foreach (string a in h.Acts) if (a.StartsWith("MessageBox:已经过去 45 分钟啦")) hasMsg = true;
+        Check("执行 番茄钟（For N + Message）", st == "LIMIT" && hasMsg && CountAct(h, "Delay:60000") >= 45,
+          st + " :: Delay60000=" + CountAct(h, "Delay:60000") + " :: " + JoinActs(h, 6));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "自动喊话.Q"), h, 600, 1);
+        string exp = "Delay:500 ; Say:这是自动喊的第1句话 ; KeyPress:13x1 ; Delay:3000 ; Say:这是自动喊的第2句话";
+        Check("执行 自动喊话（SetSimMode+SayString）", st == "LIMIT" && JoinActs(h, 5) == exp, st + " :: " + JoinActs(h, 5));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "一键锁屏.Q"), h, 0, 1);
+        Check("执行 一键锁屏（WScript.Shell.Run）", st == "OK" && JoinActs(h, 2) == "Run:rundll32.exe user32.dll,LockWorkStation", st + " :: " + JoinActs(h, 3));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        h.InputAnswers.Enqueue("25:00");
+        h.InputAnswers.Enqueue("12:99");
+        h.InputAnswers.Enqueue(DateTime.Now.ToString("H:mm"));
+        string st = RunMock(Path.Combine(_dir, "自动定时关机.Q"), h, 800, 1);
+        bool err1 = false, err2 = false, run = HasAct(h, "Run:shutdown /f /s /t 0");
+        foreach (string a in h.Acts) {
+          if (a.Contains("小时格式输入错误")) err1 = true;
+          if (a.Contains("分钟格式输入错误")) err2 = true;
+        }
+        Check("执行 自动定时关机（Popup/InputBox/RegRead/时间函数）",
+          (st == "LIMIT" || st == "OK") && err1 && err2 && HasAct(h, "Popup:") && CountAct(h, "InputBox:") >= 3 && run,
+          st + " :: " + JoinActs(h, 30));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "自动备份", "自动备份功能说明.Q"), h, 0, 1);
+        Check("执行 自动备份功能说明（Sub/Call/Plugin.Sys.GetDir）",
+          st == "OK" && CountAct(h, "MessageBox:") == 3 && HasAct(h, "Run:" + h.MockDir + "\\QMScript\\自动备份"),
+          st + " :: " + JoinActs(h, 6));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        h.WaitKeyVk = 89;
+        string st = RunMock(Path.Combine(_dir, "按键精灵自我介绍.Q"), h, 8000, 1);
+        bool ok = (st == "LIMIT" || st == "OK") && HasAct(h, "Run:notepad") && HasAct(h, "Say:") && HasAct(h, "KeyDown:18") &&
+          HasAct(h, "KeyUp:18") && CountAct(h, "WaitKey") >= 2 && HasAct(h, "MoveTo:") && h.Acts.Count > 150;
+        Check("执行 按键精灵自我介绍（Sub/Call/WaitKey/While/画圆）", ok,
+          st + " :: acts=" + h.Acts.Count + " :: head=" + JoinActs(h, 8));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "按键精灵脚本界面演示.Q"), h, 100, 1);
+        Check("执行 按键精灵脚本界面演示（MessageBox 后 EndScript）", st == "OK" && h.Acts.Count == 1 && h.Acts[0].StartsWith("MessageBox:"),
+          st + " :: " + JoinActs(h, 3));
+      }
+      {
+        string web = Path.Combine(_dir, "网页", "WQM-一键百度搜索按键精灵.Q");
+        if (File.Exists(web)) {
+          MockScriptHost h = new MockScriptHost();
+          string st = RunMock(web, h, 100, 1);
+          Check("网页宏脚本给出清晰的不支持提示", st.StartsWith("ERR:") && st.Contains("未移植"), st);
+        } else Check("网页宏脚本给出清晰的不支持提示", false, "文件不存在: " + web);
+      }
+
+      // 2b. 第八轮新增：工具清单、屏幕标尺、配色解析、两个新脚本
+      {
+        bool toolsOk = Tools.All.Length == 10 && Tools.Get("jiggle") != null && Tools.Get("ruler") != null &&
+          Tools.Name("jiggle") == "鼠标防挂机" && Tools.Name("ruler") == "屏幕标尺";
+        Check("原生工具清单（10 个，含鼠标防挂机 / 屏幕标尺）", toolsOk, "count=" + Tools.All.Length + " last=" + Tools.Name("ruler"));
+      }
+      {
+        RulerResult r1 = RulerResult.Create(120, 80, 760, 560);
+        RulerResult r0 = RulerResult.Create(10, 10, 10, 40);
+        RulerResult r2 = RulerResult.Create(760, 560, 120, 80);
+        bool ok = r1.Copied && r1.W == 640 && r1.H == 480 && r1.Text == "640 × 480" && !r0.Copied && r2.Text == "640 × 480" && r2.Copied;
+        Check("屏幕标尺尺寸计算（反向拖拽 / 零宽不计）", ok, "r1=" + r1.Text + " copied=" + r1.Copied + " r0=" + r0.Copied + " r2=" + r2.Text);
+      }
+      {
+        System.Windows.Media.Color c1;
+        bool ok1 = Theme.TryParseHex(" #3d7eff ", out c1) && c1.R == 0x3D && c1.G == 0x7E && c1.B == 0xFF;
+        bool ok2 = Theme.NormalizeHex("#abc") == "#AABBCC" && Theme.NormalizeHex("B8862E") == "#B8862E";
+        bool ok3 = !Theme.TryParseHex("#12", out c1) && Theme.NormalizeHex("zzzzzz") == null && Theme.NormalizeHex(null) == null;
+        Check("界面定制：颜色解析与规范化", ok1 && ok2 && ok3, "ok1=" + ok1 + " ok2=" + ok2 + " ok3=" + ok3);
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunMock(Path.Combine(_dir, "系统文件夹快开.Q"), h, 0, 1);
+        Check("执行 系统文件夹快开（WScript.Shell.Run）", st == "OK" && h.Acts.Count == 1 && h.Acts[0] == "Run:explorer.exe shell:Downloads",
+          st + " :: " + JoinActs(h, 3));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        h.ClipboardText = "  Hello   Q   World \r\n";
+        string st = RunMock(Path.Combine(_dir, "剪贴板文本整理.Q"), h, 0, 1);
+        bool ok = st == "OK" && h.ClipboardText == "Hello Q World" && h.Acts.Count == 2 &&
+          h.Acts[0] == "SetClipboard:Hello Q World" && h.Acts[1].StartsWith("MessageBox:已整理并写回剪贴板");
+        Check("执行 剪贴板文本整理（合并空白 / Replace）", ok, st + " :: cb=[" + h.ClipboardText + "] :: " + JoinActs(h, 3));
+      }
+      {
+        MockScriptHost h = new MockScriptHost();
+        h.ClipboardText = " \r\n\t ";
+        string st = RunMock(Path.Combine(_dir, "剪贴板文本整理.Q"), h, 0, 1);
+        bool ok = st == "OK" && h.ClipboardText == " \r\n\t " && h.Acts.Count == 1 && h.Acts[0].StartsWith("MessageBox:剪贴板里没有可整理的文本");
+        Check("执行 剪贴板文本整理（空白剪贴板给出提示）", ok, st + " :: " + JoinActs(h, 2));
+      }
+      {
+        string oldOverride = Config.OverridePath; bool oldSL = Config.SuppressLoad, oldSS = Config.SuppressSave;
+        string cfgTmp = Path.Combine(Path.GetTempPath(), "qm_selftest_config.ini");
+        try {
+          try { File.Delete(cfgTmp); } catch { }
+          Config.OverridePath = cfgTmp; Config.SuppressLoad = false; Config.SuppressSave = false;
+          Config.ResetAppearance(); Config.JiggleSec = 75; Config.Selected = "jiggle";
+          Config.ThemeName = "light"; Config.AccentHex = "#3D7EFF"; Config.Pattern = "grid";
+          Config.BrandName = "测试工坊"; Config.BrandMeta = "TEST / 2026"; Config.SideWidth = 236;
+          Config.Save();
+          Config.ResetAllForShot();
+          Config.Load();
+          bool ok = Config.ThemeName == "light" && Config.AccentHex == "#3D7EFF" && Config.Pattern == "grid" &&
+            Config.BrandName == "测试工坊" && Config.BrandMeta == "TEST / 2026" && Config.SideWidth == 236 &&
+            Config.JiggleSec == 75 && Config.Selected == "jiggle";
+          Check("Config 外观定制 / 防挂机 / 选中工具持久化", ok,
+            "theme=" + Config.ThemeName + " accent=" + Config.AccentHex + " pattern=" + Config.Pattern + " brand=" + Config.BrandName + " meta=" + Config.BrandMeta + " side=" + Config.SideWidth + " jiggle=" + Config.JiggleSec + " sel=" + Config.Selected);
+          try { File.Delete(cfgTmp); } catch { }
+        } catch (Exception ex) { Check("Config 外观定制 / 防挂机 / 选中工具持久化", false, ex.Message); }
+        finally {
+          Config.OverridePath = oldOverride; Config.SuppressLoad = oldSL; Config.SuppressSave = oldSS;
+          Config.ResetAllForShot();
+        }
+      }
+      // 2c. 第九轮：新品牌默认值、旧配置迁移、图标与字体
+      {
+        string oldOverride = Config.OverridePath; bool oldSL = Config.SuppressLoad, oldSS = Config.SuppressSave;
+        string cfgTmp = Path.Combine(Path.GetTempPath(), "qm_selftest_migrate.ini");
+        try {
+          Config.OverridePath = cfgTmp; Config.SuppressLoad = false; Config.SuppressSave = false;
+          File.WriteAllLines(cfgTmp, new string[] {
+            "theme=dark", "accent=", "pattern=dots", "brand=按键精灵", "brand_meta=QMACRO / 2014—2026",
+            "side_width=210", "clicker_ms=88", "selected=clicker"
+          });
+          Config.ResetAllForShot();
+          Config.Load();
+          string[] saved = File.ReadAllLines(cfgTmp);
+          bool savedHasV4 = false;
+          foreach (string ln in saved) if (ln == "ui_version=4") savedHasV4 = true;
+          bool ok = Config.BrandName == "天工" && Config.BrandMeta == "TIANGONG · AUTOMATION SUITE" &&
+            Config.UiVersion == 4 && Config.SideWidth == 210 && Config.ClickerMs == 88 && savedHasV4;
+          Check("Config 旧品牌/2014 迁移到天工并写回 v4", ok,
+            "brand=" + Config.BrandName + " meta=" + Config.BrandMeta + " side=" + Config.SideWidth + " ms=" + Config.ClickerMs + " savedV4=" + savedHasV4);
+          try { File.Delete(cfgTmp); } catch { }
+        } catch (Exception ex) { Check("Config 旧品牌/2014 迁移到天工并写回 v4", false, ex.Message); }
+        finally {
+          Config.OverridePath = oldOverride; Config.SuppressLoad = oldSL; Config.SuppressSave = oldSS;
+          Config.ResetAllForShot();
+        }
+      }
+      {
+        int badIcons = 0; int n = 0;
+        foreach (string file in Directory.GetFiles(_dir, "*.Q")) n++;
+        string[] glyphs = new string[] { "compass", "library", "palette", "settings-2", "cpu", "drafting-compass", "file-text", "search", "moon", "sun", "minus", "square", "copy", "x" };
+        foreach (string g in glyphs) { if (!LucideIcons.Paths.ContainsKey(g)) badIcons++; }
+        bool fontsOk = Ui.DisplayFont.IndexOf("Noto Serif SC", StringComparison.Ordinal) >= 0 &&
+          Ui.UiFont.IndexOf("Microsoft YaHei UI", StringComparison.Ordinal) >= 0 &&
+          Ui.NumFont.IndexOf("Cascadia Mono", StringComparison.Ordinal) >= 0 &&
+          Ui.DisplayFont.IndexOf("SimSun", StringComparison.Ordinal) < 0;
+        bool ok = badIcons == 0 && LucideIcons.Paths.Count >= 55 && fontsOk;
+        int parseBad = 0;
+        foreach (string k in LucideIcons.Paths.Keys) {
+          try { System.Windows.Media.Geometry g = LucideIcons.Build(k); if (g == null) parseBad++; }
+          catch { parseBad++; }
+        }
+        bool allParse = parseBad == 0;
+        ok = ok && allParse;
+        Check("Lucide 矢量图标与思源宋体/雅黑/Cascadia 字体体系", ok,
+          "icons=" + LucideIcons.Paths.Count + " missing=" + badIcons + " parseBad=" + parseBad + " fonts=" + fontsOk + " scripts=" + n);
+      }
+
+      // 3. QScriptDoc 读写往返
+      try {
+        string tmp = Path.Combine(Path.GetTempPath(), "qm_selftest_doc.Q");
+        File.Copy(Path.Combine(_dir, "连点器Pro.Q"), tmp, true);
+        QScriptDoc d = QScriptDoc.Load(tmp);
+        string oldMacro = d.GetValue("General", "MacroID");
+        d.Description = "自测改名";
+        d.BeginHotkey = 113; d.StopHotkey = 122; d.Enabled = true; d.RepeatType = 1; d.RepeatNumber = 3;
+        d.Vars[0].SelectedValue = 1;
+        d.WriteVarLine(d.Vars[0]);
+        d.ApplyPropsToHeader();
+        d.Save();
+        QScriptDoc d2 = QScriptDoc.Load(tmp);
+        bool ok = d2.Description == "自测改名" && d2.BeginHotkey == 113 && d2.StopHotkey == 122 && d2.Enabled && d2.RepeatType == 1 && d2.RepeatNumber == 3 &&
+          d2.GetValue("General", "MacroID") == oldMacro && d2.GetValue("General", "SyntaxVersion") == "2" &&
+          d2.Vars.Count == 2 && d2.Vars[0].SelectedValue == 1 && d2.Vars[1].NumText == "50" &&
+          d2.CodeLines.Count == d.CodeLines.Count;
+        Check("QScriptDoc 属性/UserVar 写回并重载", ok, "desc=" + d2.Description + " begin=" + d2.BeginHotkey + " stop=" + d2.StopHotkey + " en=" + d2.Enabled + " rt=" + d2.RepeatType + " rn=" + d2.RepeatNumber + " vars=" + d2.Vars.Count + " sel=" + (d2.Vars.Count > 0 ? d2.Vars[0].SelectedValue : -1) + " num1=" + (d2.Vars.Count > 1 ? d2.Vars[1].NumText : "?") + " lines=" + d2.CodeLines.Count + "/" + d.CodeLines.Count + " mid=" + d2.GetValue("General", "MacroID") + " sv=" + d2.GetValue("General", "SyntaxVersion"));
+        // 字符串转义
+        string s2 = QScriptDoc.Quote("说\"你好\"");
+        Check("QScriptDoc 字符串引号转义", s2 == "\"说\"\"你好\"\"\"", s2);
+        try { File.Delete(tmp); } catch { }
+      } catch (Exception ex) { Check("QScriptDoc 属性/UserVar 写回并重载", false, ex.ToString()); }
+
+      // 4. 新脚本模板 + 引擎生命周期
+      try {
+        string tmp = Path.Combine(Path.GetTempPath(), "qm_selftest_run.Q");
+        QScriptDoc doc = new QScriptDoc();
+        doc.FilePath = tmp;
+        doc.Header.AddRange(new string[] { "[General]", "Description=生命周期测试", "SyntaxVersion=2", "BeginHotkey=112", "StopHotkey=123", "MacroID=TEST0001", "Enable=0", "[Repeat]", "Type=0", "Number=1", "[Comment]" });
+        doc.CodeLines.AddRange(new string[] { "Rem a", "Delay 60000", "Goto a" });
+        doc.Description = "生命周期测试";
+        doc.ApplyPropsToHeader(); doc.Save();
+        QScriptDoc ld = QScriptDoc.Load(tmp);
+        Check("新建脚本模板可保存/加载", ld.Description == "生命周期测试" && ld.CodeLines.Count == 3, "desc=" + ld.Description + " count=" + ld.CodeLines.Count + " header=" + ld.Header.Count);
+
+        Engine.StartScript("__selftest_stop__", "Rem a\nDelay 60000\nGoto a", 0, 1, _dir, "F12");
+        Thread.Sleep(300);
+        bool running = Engine.ActiveId == "qscript" && Engine.ActiveKind == "script";
+        Engine.StopAll();
+        bool stopped = Engine.ActiveId == null && Engine.LastScriptResult == "已手动停止";
+        Check("引擎：启动脚本并 F9/停止（延时中可中断）", running && stopped, "running=" + running + " result=" + Engine.LastScriptResult);
+
+        Engine.StartScript("__selftest_end__", "TracePrint 1\nEndScript\nLeftClick 1", 0, 1, _dir, "");
+        string res1 = WaitDone(1500);
+        Check("引擎：EndScript 正常结束且不执行后续语句", res1 == "脚本执行结束" && Engine.LastScriptOk, res1);
+
+        Engine.StartScript("__selftest_err__", "LeftClick 1\nNoSuchCmd 123", 0, 1, _dir, "");
+        string res2 = WaitDone(1500);
+        Check("引擎：未知命令报错带行号", res2.Contains("第 2 行") && !Engine.LastScriptOk, res2);
+
+        Engine.StartScript("__selftest_loop__", "Delay 30", 0, 2, _dir, "");
+        string res3 = WaitDone(1500);
+        Check("引擎：RepeatNumber=2 执行两遍", res3 == "执行完成", res3);
+
+        try { File.Delete(tmp); } catch { }
+      } catch (Exception ex) { Check("引擎生命周期", false, ex.ToString()); }
+
+      // 5. 热键映射
+      {
+        bool ok = QScriptDoc.NameToVk("F12") == 123 && QScriptDoc.NameToVk("F1") == 112 && QScriptDoc.NameToVk("无") == 0 &&
+          QScriptDoc.VkToName(121) == "F10" && QScriptDoc.VkToName(0) == "无" && QScriptDoc.NameToVk("A") == 65 && QScriptDoc.NameToVk("回车") == 13;
+        Check("热键名称 <-> 虚拟键映射", ok, "");
+      }
+
+      _r.AppendLine(new string('-', 60));
+      _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);
+      try { File.WriteAllText(outPath, _r.ToString(), new UTF8Encoding(false)); } catch { }
+      return _fail == 0 ? 0 : 1;
+    }
+
+    static string WaitDone(int timeoutMs) {
+      int waited = 0;
+      while (waited < timeoutMs) {
+        if (Engine.ActiveId != "qscript") return Engine.LastScriptResult;
+        Thread.Sleep(25); waited += 25;
+      }
+      Engine.StopAll();
+      return "TIMEOUT(" + Engine.LastScriptResult + ")";
+    }
+  }
+}
