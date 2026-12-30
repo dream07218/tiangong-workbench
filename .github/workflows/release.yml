@@ -68,31 +68,31 @@ jobs:
           GH_REPO: dream07218/tiangong-workbench
         run: |
           $notes = @'
-## 天工工作台 v4.0.0
+          ## 天工工作台 v4.0.0
 
-现代 Windows 桌面自动化套件 · 夜穹鎏金
+          现代 Windows 桌面自动化套件 · 夜穹鎏金
 
-### 本次安装器与发布改进
-- 主程序改为普通权限启动（asInvoker），不再每次启动都弹 UAC；补充文件版本 4.0.0.0、产品名与公司信息
-- 安装器全面重写：隐藏安装清单、空间预检、禁止覆盖非空目录、拒绝覆盖运行中程序、失败自动回滚
-- 升级/修复安装：保留用户修改和新增的脚本，未改动的内置脚本随版本更新；可勾选「覆盖已有内置脚本（修复安装）」
-- 卸载改由独立精简的 `uninstall.exe` 完成（位于 `%LOCALAPPDATA%\TianGong\uninstall.exe`），只删除清单登记且未被修改的文件，不递归删目录，不误删用户文件
-- 快捷方式归属校验：已有同名快捷方式先备份、卸载时恢复；`--no-desktop` 不触碰桌面快捷方式
-- 安装界面：高 DPI 适配、现代文件夹选择器、实时路径校验、键盘焦点与 Enter/Esc、拦截安装中 Alt+F4、进度单调递增
-- 安装器源码、清单、载荷打包脚本与一键构建脚本已纳入仓库；GitHub Actions 从源码自动构建并发布，tag 与 main 同步，Release 提供 SHA256 校验文件
-- 静默安装/卸载：`Setup.exe --silent-install <目录> [--no-desktop] [--repair]`、`uninstall.exe --silent-uninstall <目录>`；返回码 0/1/2，日志 `%TEMP%\TianGongSetup.log`
-- 说明：安装包尚未使用商业代码签名证书，首次运行可能出现 SmartScreen 提示，请先核对下方 SHA256
+          ### 本次安装器与发布改进
+          - 主程序改为普通权限启动（asInvoker），不再每次启动都弹 UAC；补充文件版本 4.0.0.0、产品名与公司信息
+          - 安装器全面重写：隐藏安装清单、空间预检、禁止覆盖非空目录、拒绝覆盖运行中程序、失败自动回滚
+          - 升级/修复安装：保留用户修改和新增的脚本，未改动的内置脚本随版本更新；可勾选「覆盖已有内置脚本（修复安装）」
+          - 卸载改由独立精简的 `uninstall.exe` 完成（位于 `%LOCALAPPDATA%\TianGong\uninstall.exe`），只删除清单登记且未被修改的文件，不递归删目录，不误删用户文件
+          - 快捷方式归属校验：已有同名快捷方式先备份、卸载时恢复；`--no-desktop` 不触碰桌面快捷方式
+          - 安装界面：高 DPI 适配、现代文件夹选择器、实时路径校验、键盘焦点与 Enter/Esc、拦截安装中 Alt+F4、进度单调递增
+          - 安装器源码、清单、载荷打包脚本与一键构建脚本已纳入仓库；GitHub Actions 从源码自动构建并发布，tag 与 main 同步，Release 提供 SHA256 校验文件
+          - 静默安装/卸载：`Setup.exe --silent-install <目录> [--no-desktop] [--repair]`、`uninstall.exe --silent-uninstall <目录>`；返回码 0/1/2，日志 `%TEMP%\TianGongSetup.log`
+          - 说明：安装包尚未使用商业代码签名证书，首次运行可能出现 SmartScreen 提示，请先核对下方 SHA256
 
-### 文件
-- `TianGong-Workbench-v4.0.0-Setup.exe`：{{SIZE}} 字节（约 {{KB}} KB）
-- `SHA256SUMS.txt`
+          ### 文件
+          - `TianGong-Workbench-v4.0.0-Setup.exe`：{{SIZE}} 字节（约 {{KB}} KB）
+          - `SHA256SUMS.txt`
 
-### SHA256
-`{{HASH}}`
+          ### SHA256
+          `{{HASH}}`
 
-### 系统要求
-Windows 10 / 11 64 位，.NET Framework 4.x（系统自带）；安装与卸载无需管理员权限
-'@
+          ### 系统要求
+          Windows 10 / 11 64 位，.NET Framework 4.x（系统自带）；安装与卸载无需管理员权限
+          '@
           $notes = $notes.Replace('{{SIZE}}', $env:setup_size).Replace('{{KB}}', $env:setup_kb).Replace('{{HASH}}', $env:setup_hash)
           $notes | Set-Content -LiteralPath "dist\release-notes.md" -Encoding utf8
 

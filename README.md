@@ -15,7 +15,7 @@
 
 ## 下载安装包（推荐）
 
-**[下载 天工工作台 v4.0.0 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.0.0/TianGong-Workbench-v4.0.0-Setup.exe)**（约 405 KB，SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)）
+**[下载 天工工作台 v4.0.0 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.0.0/TianGong-Workbench-v4.0.0-Setup.exe)**（约 405 KB，SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)，每次发布同时附带 `SHA256SUMS.txt` 校验文件）
 
 - **系统要求**：Windows 10 / 11 64 位，.NET Framework 4.x（系统自带）。
 - 双击安装，自选空文件夹；默认安装到 `%LOCALAPPDATA%\Programs\TianGong`，安装与卸载都**无需管理员权限**。
