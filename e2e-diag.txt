@@ -1,0 +1,45 @@
+exit=1
+[PASS] 全新静默安装返回 0 exit=0
+[PASS] 主程序、清单、使用说明已安装 
+[PASS] 卸载助手与修复入口已写入服务目录 
+[PASS] 未残留安装恢复日志 
+[PASS] 沙盒桌面快捷方式已创建 
+[PASS] 沙盒开始菜单快捷方式已创建 
+[FAIL] 注册表记录版本/位置/修复入口 ver=4.1.0
+[PASS] 日志写入应用数据目录（非 %TEMP%） 
+[PASS] 已安装主程序自测全部通过 PASS=34 FAIL=0
+[PASS] 自测报告版本号与程序版本一致 天工工作台 · 夜穹鎏金 v4.1.0 自测报告 2026-12-30 15:36:56
+[PASS] 覆盖升级返回 0 exit=0
+[PASS] 升级保留用户修改过的官方脚本 一键输入日期时间.Q
+[PASS] 升级保留用户新增的自定义脚本 
+[PASS] 升级后桌面快捷方式未受影响 
+[PASS] 修复安装返回 0 exit=0
+[PASS] 修复安装恢复官方脚本内容 一键输入日期时间.Q
+[PASS] 修复安装保留用户新增脚本 
+[PASS] 修复后自测全部通过 PASS=34 FAIL=0
+[PASS] 无效修复入口返回参数错误（退出码 2） exit=2
+[PASS] 崩溃恢复还原因安装被替换的文件 
+[PASS] 崩溃恢复删除半安装新建的文件 
+[PASS] 崩溃恢复清理暂存与备份目录 
+[PASS] 崩溃恢复完成后删除恢复日志 
+[PASS] 崩溃恢复不影响正常安装的程序与清单 
+[PASS] 静默卸载返回 0 exit=0
+[PASS] 卸载移除程序与清单 
+[PASS] 卸载保留用户自定义脚本 
+[PASS] 卸载移除沙盒快捷方式 
+[PASS] 卸载移除注册表卸载项 
+[PASS] 卸载后延迟自清理卸载助手与修复入口 
+[SKIP] 当前进程为管理员，跳过非管理员拒绝用例
+工作目录保留: C:\Users\RUNNER~1\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645
+E2E 结果: PASS 29 / FAIL 1
+
+--- setup.log ---
+2026-12-30 15:36:55  开始安装: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 desktop=True repair=False
+2026-12-30 15:36:55  安装完成: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 文件=39 保留用户脚本=0 修复=False
+2026-12-30 15:36:58  开始安装: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 desktop=False repair=False
+2026-12-30 15:36:58  安装完成: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 文件=38 保留用户脚本=1 修复=False
+2026-12-30 15:36:58  开始安装: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 desktop=False repair=True
+2026-12-30 15:36:58  安装完成: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 文件=39 保留用户脚本=0 修复=True
+2026-12-30 15:36:59  已恢复上次中断的安装: C:\Users\RUNNER~1\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\recover_app
+2026-12-30 15:36:59  开始卸载: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1
+2026-12-30 15:36:59  卸载完成: C:\Users\runneradmin\AppData\Local\Temp\tg_e2e_8230e19711724f949ee731e150397645\app1 保留用户文件=0
