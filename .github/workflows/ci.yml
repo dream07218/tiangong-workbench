@@ -6,7 +6,7 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -88,7 +88,21 @@ jobs:
 
       - name: Installer end-to-end test (sandboxed)
         shell: pwsh
-        run: ./installer/test-installer.ps1
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'e2e.log'
+          $ErrorActionPreference = 'Continue'
+          & ./installer/test-installer.ps1 *>&1 | Tee-Object -FilePath $log | Out-Host
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $txt = Get-Content -LiteralPath $log -Raw -Encoding UTF8
+            [IO.File]::WriteAllText((Join-Path $PWD 'e2e-failure.txt'), $txt, (New-Object System.Text.UTF8Encoding($false)))
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add e2e-failure.txt
+            git commit -m 'ci: 记录 E2E 失败日志'
+            git push origin HEAD:main
+            throw "Installer E2E failed exit=$code"
+          }
 
       - name: Generate winget manifest bundle
         shell: pwsh
