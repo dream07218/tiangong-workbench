@@ -13,4 +13,7 @@ jobs:
       - name: Cancel legacy v4.0.0 release run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh run cancel 52779064567 --repo dream07218/tiangong-workbench || true
+        run: |
+          gh run cancel 52779253582 --repo dream07218/tiangong-workbench || true
+          sleep 3
+          gh run list --repo dream07218/tiangong-workbench --limit 6
