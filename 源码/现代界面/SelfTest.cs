@@ -57,7 +57,7 @@ namespace QmModern {
       _dir = scriptDir;
       _outPath = outPath;
       try { File.WriteAllText(outPath, "自测开始 " + DateTime.Now.ToString("HH:mm:ss") + "\r\n", new UTF8Encoding(false)); } catch { }
-      _r.AppendLine("天工工作台 · 夜穹鎏金 v4.0 自测报告 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+      _r.AppendLine("天工工作台 · 夜穹鎏金 v" + UpdateChecker.CurrentVersion + " 自测报告 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
       _r.AppendLine("脚本目录: " + _dir);
       _r.AppendLine(new string('-', 60));
 
@@ -356,6 +356,29 @@ namespace QmModern {
           QScriptDoc.VkToName(121) == "F10" && QScriptDoc.VkToName(0) == "无" && QScriptDoc.NameToVk("A") == 65 && QScriptDoc.NameToVk("回车") == 13;
         Check("热键名称 <-> 虚拟键映射", ok, "");
       }
+
+      // 6. 脚本文本编码自动识别（仓库 UTF-8 与运行时 GBK 均可直接读取）
+      try {
+        string template = "[General]\r\nDescription=编码测试\r\nSyntaxVersion=2\r\nBeginHotkey=112\r\nStopHotkey=123\r\nMacroID=ENC00001\r\nEnable=0\r\n[Repeat]\r\nType=0\r\nNumber=1\r\n[Comment]\r\n[Script]\r\nTracePrint 1\r\n";
+        string tu = Path.Combine(Path.GetTempPath(), "qm_selftest_utf8.Q");
+        string tg = Path.Combine(Path.GetTempPath(), "qm_selftest_gbk.Q");
+        File.WriteAllText(tu, template, new UTF8Encoding(false));
+        File.WriteAllText(tg, template, QScriptDoc.Gbk);
+        QScriptDoc du = QScriptDoc.Load(tu);
+        QScriptDoc dg = QScriptDoc.Load(tg);
+        Check("QScriptDoc 自动识别 UTF-8 / GBK 脚本", du.Description == "编码测试" && dg.Description == "编码测试" && du.CodeLines.Count == 1 && du.CodeLines[0] == "TracePrint 1", "utf8=" + du.Description + " gbk=" + dg.Description);
+        try { File.Delete(tu); } catch { }
+        try { File.Delete(tg); } catch { }
+      } catch (Exception ex) { Check("QScriptDoc 自动识别 UTF-8 / GBK 脚本", false, ex.ToString()); }
+
+      // 7. 版本更新解析与比较（离线测试，不访问网络）
+      try {
+        string json = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://example.com/release\",\"body\":\"notes\"}";
+        UpdateInfo newer = UpdateChecker.ParseRelease(json, "4.1.0");
+        UpdateInfo same = UpdateChecker.ParseRelease(json, "9.9.9");
+        UpdateInfo bad = UpdateChecker.ParseRelease("not json", "4.1.0");
+        Check("更新检查：解析 Release 并比较版本号", newer.Error.Length == 0 && newer.IsNewer && newer.Tag == "v9.9.9" && newer.HtmlUrl == "https://example.com/release" && !same.IsNewer && bad.Error.Length > 0, "newer=" + newer.IsNewer + " same=" + same.IsNewer);
+      } catch (Exception ex) { Check("更新检查：解析 Release 并比较版本号", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);

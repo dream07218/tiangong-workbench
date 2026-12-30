@@ -247,6 +247,9 @@ namespace QmModern {
   public class SettingsPage : IPage {
     MainWindow _win;
     TextBlock _stats;
+    TextBlock _updateStatus, _adminStatus;
+    Button _updateBtn, _downloadBtn, _adminBtn;
+    string _latestUrl = UpdateChecker.ReleasesUrl;
     Border _themeDark, _themeLight;
     ScrollViewer _body;
 
@@ -305,8 +308,37 @@ namespace QmModern {
       Append(card4, data);
       stack.Children.Add(card4);
 
+      // 运行权限
+      Border card45 = Card("运行权限", "默认以普通权限（asInvoker）启动，不触发 UAC；需要操控以管理员身份运行的窗口（受 Windows UIPI 限制）时，可切换到管理员模式。");
+      StackPanel perm = new StackPanel();
+      _adminStatus = Ui.Text("", 12.5, Theme.Text1);
+      _adminStatus.TextWrapping = TextWrapping.Wrap; _adminStatus.TextTrimming = TextTrimming.None; _adminStatus.LineHeight = 20;
+      perm.Children.Add(_adminStatus);
+      _adminBtn = Ui.Small(Ui.SubtleBtn("以管理员身份重新启动", delegate { OnAdminRestart(); }), 12.5, new Thickness(12, 6, 12, 6));
+      _adminBtn.HorizontalAlignment = HorizontalAlignment.Left;
+      _adminBtn.Margin = new Thickness(0, 10, 0, 0);
+      perm.Children.Add(_adminBtn);
+      Append(card45, perm);
+      stack.Children.Add(card45);
+
+      // 版本更新
+      Border card46 = Card("版本更新", "当前版本 v" + UpdateChecker.CurrentVersion + " · 从 GitHub Releases 检查最新正式版，可打开发布页下载新版本或回退到历史版本。");
+      StackPanel upd = new StackPanel();
+      _updateStatus = Ui.Text("尚未检查更新。", 12.5, Theme.Text2);
+      _updateStatus.TextWrapping = TextWrapping.Wrap; _updateStatus.TextTrimming = TextTrimming.None; _updateStatus.LineHeight = 20;
+      upd.Children.Add(_updateStatus);
+      StackPanel upBtns = new StackPanel(); upBtns.Orientation = Orientation.Horizontal; upBtns.Margin = new Thickness(0, 10, 0, 0);
+      _updateBtn = Ui.Small(Ui.PrimaryBtn("检查更新", delegate { OnCheckUpdate(); }), 12.5, new Thickness(14, 7, 14, 7));
+      upBtns.Children.Add(_updateBtn);
+      _downloadBtn = Ui.Small(Ui.SubtleBtn("打开发布页", delegate { PlatformServices.OpenUrl(_latestUrl); }), 12.5, new Thickness(14, 7, 14, 7));
+      _downloadBtn.Margin = new Thickness(10, 0, 0, 0);
+      upBtns.Children.Add(_downloadBtn);
+      upd.Children.Add(upBtns);
+      Append(card46, upd);
+      stack.Children.Add(card46);
+
       // 关于
-      Border card5 = Card("关于", "天工工作台 v4.0 · 夜穹鎏金 —— 10 个原生工具（连点器、翻页、连发、防休眠、番茄钟、锁屏、宏录制器、屏幕取色器、鼠标防挂机、屏幕标尺）+ 内置 Q 语言解释器与脚本编辑器，支持界面配色 / 底纹 / 品牌字样 / 侧栏宽度的个性化定制。界面图标取自 GitHub 开源项目 Lucide（ISC License），标题采用 Noto Serif SC，正文采用微软雅黑 UI，数字采用 Cascadia Mono。旧版可视化界面已退役，原版 exe 备份保存在程序目录的「备份」里，仅供留念。");
+      Border card5 = Card("关于", "天工工作台 v" + UpdateChecker.CurrentVersion + " · 夜穹鎏金 —— 10 个原生工具（连点器、翻页、连发、防休眠、番茄钟、锁屏、宏录制器、屏幕取色器、鼠标防挂机、屏幕标尺）+ 内置 Q 语言解释器与脚本编辑器，支持界面配色 / 底纹 / 品牌字样 / 侧栏宽度的个性化定制。界面图标取自 GitHub 开源项目 Lucide（ISC License），标题采用 Noto Serif SC，正文采用微软雅黑 UI，数字采用 Cascadia Mono。项目代码以 MIT License 发布，第三方许可见仓库 THIRD-PARTY-NOTICES.txt。");
       Append(card5, new StackPanel());
       card5.Margin = new Thickness(0, 0, 0, 20);
       stack.Children.Add(card5);
@@ -322,7 +354,60 @@ namespace QmModern {
     public string Subtitle { get { return "外观、界面定制、快捷键、脚本引擎与数据目录。"; } }
     public FrameworkElement RightHeader { get { return null; } }
     public FrameworkElement Body { get { return _body; } }
-    public void OnShow() { SyncTheme(); SyncStats(); }
+    public void OnShow() { SyncTheme(); SyncStats(); SyncAdmin(); }
+
+    void SyncAdmin() {
+      if (_adminStatus == null) return;
+      bool admin = PlatformServices.IsAdministrator();
+      if (admin) {
+        _adminStatus.Text = "当前权限：管理员模式。可操控管理员窗口，也可安装到受保护目录或使用 --all-users 部署。";
+        _adminStatus.Foreground = Theme.Success;
+        _adminBtn.Visibility = Visibility.Collapsed;
+      } else {
+        _adminStatus.Text = "当前权限：普通权限（推荐日常使用）。对管理员窗口发送键鼠输入或读取其界面时，Windows UIPI 会拦截，需切换到管理员模式。";
+        _adminStatus.Foreground = Theme.Text2;
+        _adminBtn.Visibility = Visibility.Visible;
+      }
+    }
+
+    void OnAdminRestart() {
+      if (PlatformServices.IsAdministrator()) return;
+      if (!PlatformServices.TryRelaunchElevated()) {
+        QDialogs.Message("未获得管理员授权（可能取消了 UAC 提示），程序将继续以普通权限运行。");
+        return;
+      }
+      Window w = Window.GetWindow(_body);
+      if (w != null) w.Close(); else Application.Current.Shutdown();
+    }
+
+    void OnCheckUpdate() {
+      if (_updateBtn == null || !_updateBtn.IsEnabled) return;
+      _updateBtn.IsEnabled = false;
+      _updateStatus.Text = "正在连接 GitHub 检查更新…";
+      _updateStatus.Foreground = Theme.Text2;
+      UpdateChecker.CheckAsync(delegate(UpdateInfo info) {
+        try {
+          _win.Dispatcher.BeginInvoke(new Action(delegate { ApplyUpdateInfo(info); _updateBtn.IsEnabled = true; }));
+        } catch { }
+      });
+    }
+
+    public void ApplyUpdateInfo(UpdateInfo info) {
+      if (_updateStatus == null || info == null) return;
+      if (!string.IsNullOrEmpty(info.HtmlUrl)) _latestUrl = info.HtmlUrl;
+      if (!string.IsNullOrEmpty(info.Error)) {
+        _updateStatus.Text = info.Error;
+        _updateStatus.Foreground = Theme.Warn;
+        return;
+      }
+      if (info.IsNewer) {
+        _updateStatus.Text = "发现新版本 " + info.Tag + "（当前 v" + info.CurrentVersion + "）。点击「打开发布页」下载新版安装包；如需回退，可在发布页选择历史版本安装包，升级/降级都会保留用户脚本。";
+        _updateStatus.Foreground = Theme.Accent;
+      } else {
+        _updateStatus.Text = "当前已是最新正式版 v" + info.CurrentVersion + "（远端版本 " + (info.Tag.Length > 0 ? info.Tag : "—") + "）。";
+        _updateStatus.Foreground = Theme.Success;
+      }
+    }
 
     public void SyncTheme() {
       _themeDark.BorderBrush = Theme.IsDark ? Theme.Accent : Theme.Border1;

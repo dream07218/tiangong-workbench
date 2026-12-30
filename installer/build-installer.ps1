@@ -1,71 +1,203 @@
-param(
-  [string]$Version = '4.0.0',
-  [string]$OutDir = ''
+﻿param(
+  [string]$Version = '',
+  [string]$OutDir = '',
+  [string]$CscPath = '',
+  [string]$SourceZip = '',
+  [string]$Python = 'python',
+  [switch]$AppOnly,
+  [switch]$KeepWork,
+  [switch]$NoSign,
+  [string]$SignTool = $env:TG_SIGNTOOL,
+  [string]$CertThumbprint = $env:TG_CERT_THUMBPRINT,
+  [string]$TimestampUrl = 'http://timestamp.digicert.com'
 )
 
+# 天工工作台 可复现构建脚本
+# - 使用固定版本 Roslyn (fetch-roslyn.ps1) + /deterministic+ + /pathmap，相同源码得到相同二进制
+# - 载荷使用确定的 ZIP（固定时间戳/属性/不压缩），脚本统一转为 GBK + CRLF
+# - 仅在配置了代码签名证书指纹（TG_CERT_THUMBPRINT 或 -CertThumbprint）时才调用 signtool 签名
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $Version) {
+  $vf = Join-Path $root 'VERSION'
+  if (-not (Test-Path -LiteralPath $vf)) { throw '缺少 VERSION 文件，且未通过 -Version 指定版本号。' }
+  $Version = ([IO.File]::ReadAllText($vf)).Trim()
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号格式无效：$Version（应为 x.y.z）" }
 if (-not $OutDir) { $OutDir = Join-Path $root 'dist' }
+$OutDir = [IO.Path]::GetFullPath($OutDir)
+$ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$fw = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
-$wpf = Join-Path $fw 'WPF'
-$csc = Join-Path $fw 'csc.exe'
 $src = Join-Path $root '源码\现代界面'
 $icon = Join-Path $src 'app.ico'
+$fw = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
+if (-not (Test-Path -LiteralPath (Join-Path $fw 'System.Windows.Forms.dll'))) {
+  $fw = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319'
+}
+$wpf = Join-Path $fw 'WPF'
 
-# 1. 从源码构建主程序（asInvoker + 版本资源）
-$mainExe = Join-Path $root '天工工作台.exe'
-$appArgs = @(
-  '/nologo', '/codepage:65001', '/target:winexe', '/platform:anycpu', '/optimize+',
-  "/win32icon:$icon", "/win32manifest:$(Join-Path $src 'app_modern.manifest')",
-  "/r:$wpf\PresentationCore.dll", "/r:$wpf\PresentationFramework.dll", "/r:$wpf\WindowsBase.dll",
-  "/r:$fw\System.Xaml.dll", "/r:$fw\System.Web.Extensions.dll",
-  "/r:$fw\System.Windows.Forms.dll", "/r:$fw\System.Drawing.dll",
-  "/out:$mainExe"
-)
-$cs = Get-ChildItem -LiteralPath $src -Filter '*.cs' | ForEach-Object { $_.FullName }
-& $csc @appArgs @cs
-if ($LASTEXITCODE -ne 0) { throw '主程序编译失败' }
-
-# 2. 准备载荷：主程序 + 使用说明 + 脚本库（转为 GBK/CRLF 的运行时编码）
-$stage = Join-Path $env:TEMP ('tg_payload_' + [guid]::NewGuid().ToString('N'))
-$stageApp = Join-Path $stage 'app'
-New-Item -ItemType Directory -Force -Path $stageApp | Out-Null
-Copy-Item -LiteralPath $mainExe -Destination (Join-Path $stageApp '天工工作台.exe') -Force
-Copy-Item -LiteralPath (Join-Path $root '使用说明.md') -Destination (Join-Path $stageApp '使用说明.md') -Force
-Copy-Item -LiteralPath (Join-Path $root '脚本库') -Destination (Join-Path $stageApp '脚本库') -Recurse -Force
-$gbk = [Text.Encoding]::GetEncoding(936)
-Get-ChildItem -LiteralPath (Join-Path $stageApp '脚本库') -Recurse -File |
-  Where-Object { $_.Extension -in '.Q', '.bak' } | ForEach-Object {
-    $text = [IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8)
-    [IO.File]::WriteAllText($_.FullName, $text, $gbk)
+function Resolve-Csc {
+  param([string]$explicit, [string]$zip)
+  if ($explicit) {
+    if (-not (Test-Path -LiteralPath $explicit)) { throw "找不到指定编译器：$explicit" }
+    return (Resolve-Path -LiteralPath $explicit).Path
   }
-$payload = Join-Path $PSScriptRoot 'payload.zip'
-& python (Join-Path $PSScriptRoot 'pack_payload.py') $stageApp $payload
-if ($LASTEXITCODE -ne 0) { throw '载荷打包失败' }
-Remove-Item -LiteralPath $stage -Recurse -Force
+  $fetch = Join-Path $PSScriptRoot 'fetch-roslyn.ps1'
+  $found = @(& $fetch -SourceZip $zip)
+  $path = ($found | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+  if (-not $path -or -not (Test-Path -LiteralPath $path)) { throw '未能获取 Roslyn 编译器（fetch-roslyn.ps1 未返回 csc.exe）。' }
+  return $path
+}
 
-# 3. 编译精简卸载程序与安装程序
-$refs = @(
-  "/r:$fw\System.Windows.Forms.dll", "/r:$fw\System.Drawing.dll",
-  "/r:$fw\System.IO.Compression.dll", "/r:$fw\System.IO.Compression.FileSystem.dll",
-  "/r:$fw\System.Core.dll"
-)
-$common = @(
-  '/nologo', '/codepage:65001', '/target:winexe', '/platform:anycpu', '/optimize+',
-  "/win32icon:$icon", "/win32manifest:$(Join-Path $PSScriptRoot 'setup.manifest')"
-) + $refs
-$source = Join-Path $PSScriptRoot 'Installer.cs'
-$uninstaller = Join-Path $PSScriptRoot 'uninstaller.exe'
-& $csc @common '/define:UNINSTALLER_BUILD' "/out:$uninstaller" $source
-if ($LASTEXITCODE -ne 0) { throw '卸载程序编译失败' }
+$csc = Resolve-Csc -explicit $CscPath -zip $SourceZip
+Write-Host "版本: $Version | 编译器: $csc"
 
-$setup = Join-Path $OutDir ("TianGong-Workbench-v$Version-Setup.exe")
-& $csc @common "/resource:$payload,payload.zip" "/resource:$uninstaller,uninstaller.bin" "/out:$setup" $source
-if ($LASTEXITCODE -ne 0) { throw '安装程序编译失败' }
+$work = Join-Path $OutDir ('_work_' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$mainOut = Join-Path $work 'app\天工工作台.exe'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mainOut) | Out-Null
 
-$hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-Host ("构建完成: {0} ({1} 字节)" -f $setup, (Get-Item -LiteralPath $setup).Length)
-Write-Host ("SHA256: {0}" -f $hash)
-Write-Host ("主程序 SHA256: {0}" -f (Get-FileHash -LiteralPath $mainExe -Algorithm SHA256).Hash)
+function Invoke-Csc {
+  param([string[]]$CompilerArgs, [string]$Label)
+  & $csc @CompilerArgs
+  if ($LASTEXITCODE -ne 0) { throw "$Label 编译失败（退出码 $LASTEXITCODE）" }
+}
+
+try {
+  # 1. 主程序（asInvoker + 版本资源 + 确定性编译 + 路径映射）
+  $cs = Get-ChildItem -LiteralPath $src -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName }
+  if (-not $cs -or $cs.Count -eq 0) { throw "未找到主程序源码：$src" }
+  $appArgs = @(
+    '/nologo', '/deterministic+', '/debug-', '/optimize+', '/codepage:65001',
+    '/target:winexe', '/platform:anycpu', ('/pathmap:{0}=/_/repo' -f $root),
+    ('/win32icon:{0}' -f $icon), ('/win32manifest:{0}' -f (Join-Path $src 'app_modern.manifest')),
+    ('/r:{0}' -f (Join-Path $wpf 'PresentationCore.dll')),
+    ('/r:{0}' -f (Join-Path $wpf 'PresentationFramework.dll')),
+    ('/r:{0}' -f (Join-Path $wpf 'WindowsBase.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Xaml.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Web.Extensions.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Windows.Forms.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Drawing.dll')),
+    ('/out:{0}' -f $mainOut)
+  ) + $cs
+  Invoke-Csc -CompilerArgs $appArgs -Label '主程序'
+  $appCopy = Join-Path $OutDir '天工工作台.exe'
+  Copy-Item -LiteralPath $mainOut -Destination $appCopy -Force
+  $appHash = (Get-FileHash -LiteralPath $appCopy -Algorithm SHA256).Hash.ToLowerInvariant()
+  Write-Host ("主程序: {0} ({1} 字节)" -f $appCopy, (Get-Item -LiteralPath $appCopy).Length)
+  Write-Host ("主程序 SHA256: {0}" -f $appHash)
+  if ($AppOnly) { return }
+
+  # 2. 准备载荷：主程序 + 使用说明 + 脚本库（统一转为 GBK + CRLF；已是 GBK 的脚本也规范化换行）
+  $stageApp = Join-Path $work 'payload\app'
+  $stageScripts = Join-Path $stageApp '脚本库'
+  New-Item -ItemType Directory -Force -Path $stageApp | Out-Null
+  Copy-Item -LiteralPath $mainOut -Destination (Join-Path $stageApp '天工工作台.exe') -Force
+  Copy-Item -LiteralPath (Join-Path $root '脚本库') -Destination $stageScripts -Recurse -Force
+
+  $gbk = [Text.Encoding]::GetEncoding(936)
+  $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+  # 使用说明：统一为 UTF-8 无 BOM + LF
+  $mdBytes = [IO.File]::ReadAllBytes((Join-Path $root '使用说明.md'))
+  $mdText = $utf8Strict.GetString($mdBytes).TrimStart([char]0xFEFF).Replace("`r`n", "`n").Replace("`r", "`n")
+  [IO.File]::WriteAllText((Join-Path $stageApp '使用说明.md'), $mdText, $utf8NoBom)
+
+  $scriptCount = 0
+  Get-ChildItem -LiteralPath $stageScripts -Recurse -File | Sort-Object FullName | ForEach-Object {
+    if ($_.Extension -notin '.Q', '.bak') { return }
+    $bytes = [IO.File]::ReadAllBytes($_.FullName)
+    $isUtf8 = $true
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    try {
+      if ($hasBom) { $text = $utf8Strict.GetString($bytes, 3, $bytes.Length - 3) }
+      else { $text = $utf8Strict.GetString($bytes) }
+    } catch {
+      $isUtf8 = $false
+      $text = $gbk.GetString($bytes)
+      if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    }
+    $text = $text.Replace("`r`n", "`n").Replace("`r", "`n").Replace("`n", "`r`n")
+    [IO.File]::WriteAllText($_.FullName, $text, $gbk)
+    $scriptCount++
+    if ($isUtf8) { Write-Host ("  转为 GBK: {0}" -f $_.Name) }
+  }
+  Write-Host ("脚本载荷: {0} 个 .Q/.bak 文件已规范化为 GBK + CRLF" -f $scriptCount)
+
+  $payload = Join-Path $work 'payload.zip'
+  & $Python (Join-Path $PSScriptRoot 'pack_payload.py') $stageApp $payload
+  if ($LASTEXITCODE -ne 0) { throw '载荷打包失败' }
+  Write-Host ("载荷 ZIP 大小: {0} 字节" -f (Get-Item -LiteralPath $payload).Length)
+
+  # 3. 卸载助手与安装程序（同样使用确定性编译）
+  $refs = @(
+    ('/r:{0}' -f (Join-Path $fw 'System.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Core.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Drawing.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Windows.Forms.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Web.Extensions.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.Management.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.IO.Compression.dll')),
+    ('/r:{0}' -f (Join-Path $fw 'System.IO.Compression.FileSystem.dll'))
+  )
+  $common = @(
+    '/nologo', '/deterministic+', '/debug-', '/optimize+', '/codepage:65001',
+    '/target:winexe', '/platform:anycpu', ('/pathmap:{0}=/_/repo' -f $root),
+    ('/win32icon:{0}' -f $icon), ('/win32manifest:{0}' -f (Join-Path $PSScriptRoot 'setup.manifest'))
+  ) + $refs
+  $source = Join-Path $PSScriptRoot 'Installer.cs'
+
+  $helperDir = Join-Path $work 'helper'
+  New-Item -ItemType Directory -Force -Path $helperDir | Out-Null
+  $uninstaller = Join-Path $helperDir 'uninstaller.exe'
+  Invoke-Csc -CompilerArgs ($common + '/define:UNINSTALLER_BUILD' + ('/out:{0}' -f $uninstaller) + $source) -Label '卸载助手'
+
+  $setupWorkDir = Join-Path $work 'setup'
+  New-Item -ItemType Directory -Force -Path $setupWorkDir | Out-Null
+  $setupName = "TianGong-Workbench-v$Version-Setup.exe"
+  $setupWork = Join-Path $setupWorkDir $setupName
+  Invoke-Csc -CompilerArgs ($common + ('/resource:{0},payload.zip' -f $payload) + ('/resource:{0},uninstaller.bin' -f $uninstaller) + ('/out:{0}' -f $setupWork) + $source) -Label '安装程序'
+
+  $setup = Join-Path $OutDir $setupName
+  Copy-Item -LiteralPath $setupWork -Destination $setup -Force
+
+  # 4. 可选代码签名：只有显式配置受信任证书指纹才会签名，不生成或使用自签证书
+  if (-not $NoSign -and $CertThumbprint) {
+    $st = $null
+    if ($SignTool -and (Test-Path -LiteralPath $SignTool)) { $st = $SignTool }
+    else {
+      $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($cmd) { $st = $cmd.Source }
+      else {
+        $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        if (Test-Path -LiteralPath $kits) {
+          $st = Get-ChildItem -LiteralPath $kits -Filter 'signtool.exe' -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        }
+      }
+    }
+    if (-not $st) { throw '已配置代码签名证书，但找不到 signtool.exe（请安装 Windows SDK 或传入 -SignTool）。' }
+    Write-Host "使用 signtool 签名安装包：$st"
+    & $st sign /sha1 $CertThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $setup
+    if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败（退出码 $LASTEXITCODE）" }
+  } else {
+    Write-Host '未配置代码签名证书（TG_CERT_THUMBPRINT），安装包保持未签名。'
+  }
+
+  # 5. 校验文件（放在 dist 中随 Release 一起上传）
+  $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sums = "$setupHash  $setupName`n$appHash  天工工作台.exe`n"
+  [IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), $sums, $utf8NoBom)
+
+  Write-Host ("构建完成: {0} ({1} 字节)" -f $setup, (Get-Item -LiteralPath $setup).Length)
+  Write-Host ("安装包 SHA256: {0}" -f $setupHash)
+  Write-Host ("主程序 SHA256: {0}" -f $appHash)
+}
+finally {
+  if (-not $KeepWork) {
+    try { if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force } } catch { }
+  }
+}

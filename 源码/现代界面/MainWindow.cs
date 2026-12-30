@@ -657,6 +657,16 @@ namespace QmModern {
         if (Engine.ActiveId == "qscript") _editor.SyncEngine();
       };
       _poll.Start();
+      // 启动时后台检查一次新版本；失败静默，不阻塞使用
+      UpdateChecker.CheckAsync(delegate(UpdateInfo info) {
+        if (info == null || !string.IsNullOrEmpty(info.Error) || !info.IsNewer) return;
+        try {
+          Dispatcher.BeginInvoke(new Action(delegate {
+            if (_settings != null) _settings.ApplyUpdateInfo(info);
+            ShowNotice("发现新版本 " + info.Tag, "当前 v" + info.CurrentVersion + "，可在「设置 → 版本更新」中打开发布页下载。", Theme.Accent.Color, 8);
+          }));
+        } catch { }
+      });
     }
 
     /// <summary>离屏截图模式：切主题 / 切页面并同步状态（不写配置）。</summary>

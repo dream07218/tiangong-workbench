@@ -9,28 +9,33 @@
 ## 功能一览
 
 - **10 个原生工具**：连点器 Pro、自动翻页阅读器、键盘连发器、防休眠助手、番茄钟休息提醒、一键锁屏、宏录制器、屏幕取色器、鼠标防挂机、屏幕标尺。
-- **Q 语言解释器**：直接运行 `脚本库\*.Q`，支持 UserVar、If/ElseIf、For/Do/While、Sub/Function、键鼠/窗口/剪贴板/文件等常用指令，自带 22 个顶层脚本。
+- **Q 语言解释器**：直接运行 `脚本库\*.Q`，支持 UserVar、If/ElseIf、For/Do/While、Sub/Function、键鼠/窗口/剪贴板/文件等常用指令，自带 22 个顶层脚本（脚本库共 27 个 `.Q` + 10 个 `.bak`，自测 34 项）。
 - **界面定制**：深色 / 浅色主题，8 套强调色，星砂 / 经纬 / 流光 / 无底纹，品牌名称与副标，侧栏宽度 176–280 px，全部实时预览并持久化。
+- **权限与更新**：设置页显示运行权限并可一键以管理员身份重启；可手动检查 GitHub 最新版本，启动时后台静默检查更新并在有新版本时提示。
 - **全局热键**：`F8` 启停当前原生工具，`F9` 停止全部，`F12` 停止当前 Q 脚本。
 
 ## 下载安装包（推荐）
 
-**[下载 天工工作台 v4.0.0 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.0.0/TianGong-Workbench-v4.0.0-Setup.exe)**（约 405 KB，SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)，每次发布同时附带 `SHA256SUMS.txt` 校验文件）
+**[下载 天工工作台 v4.1.0 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.1.0/TianGong-Workbench-v4.1.0-Setup.exe)**（SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)，每次发布同时附带 `SHA256SUMS.txt` 校验文件与 `winget` 清单包）
 
 - **系统要求**：Windows 10 / 11 64 位，.NET Framework 4.x（系统自带）。
 - 双击安装，自选空文件夹；默认安装到 `%LOCALAPPDATA%\Programs\TianGong`，安装与卸载都**无需管理员权限**。
-- 自动创建开始菜单快捷方式，可选创建桌面快捷方式；完成后可选立即启动。安装器支持高 DPI、键盘操作（Tab / Enter / Esc）与实时路径校验。
+- 管理员可用 `Setup.exe --all-users` 安装到 `%ProgramFiles%\TianGong`（供所有账户使用）。
+- 自动创建开始菜单快捷方式，可选创建桌面快捷方式；完成后可选立即启动。安装器支持高 DPI、高对比度模式与键盘操作（Tab / Enter / Esc）。
 - 安装包已内置主程序、脚本库与使用说明。**升级**时再次运行安装包选择原目录即可：未修改的内置脚本随版本更新，用户修改或新增的脚本自动保留；勾选「覆盖已有内置脚本（修复安装）」可恢复被改坏的内置脚本。
-- **卸载**：Windows「设置 → 应用 → 已安装的应用 → 天工工作台」，或运行 `%LOCALAPPDATA%\TianGong\uninstall.exe`。卸载只删除安装清单登记且未被修改的文件，用户新增或修改的脚本会保留；安装前已存在的同名桌面快捷方式会被备份并在卸载时恢复。
+- **修复**：Windows「设置 → 应用 → 已安装的应用 → 天工工作台 → 修改」，或运行 `Setup.exe --repair-ui "<安装目录>"`。
+- **卸载**：Windows「设置 → 应用 → 已安装的应用 → 天工工作台」或运行 `%LOCALAPPDATA%\TianGong\uninstall.exe`。卸载只删除安装清单登记且未被修改的文件，用户新增或修改的脚本会保留；安装前已存在的同名桌面快捷方式会被备份并在卸载时恢复。
+- **崩溃恢复**：安装中断或断电后，下次启动安装器/卸载器会按 `pending-install.txt` 自动回滚半安装的文件。
 - **静默命令行**（供脚本调用）：
-  - `Setup.exe --silent-install <目录> [--no-desktop] [--repair]`
+  - `Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]`
   - `uninstall.exe --silent-uninstall <目录>`
-  - 返回码：`0` 成功、`1` 失败、`2` 参数错误；日志位于 `%TEMP%\TianGongSetup.log`。
-- 安装包与主程序目前**未使用商业代码签名证书**，首次运行可能弹出 SmartScreen 提示；请先核对 Release 页面公布的 SHA256，再选择「仍要运行」。
+  - 返回码：`0` 成功、`1` 失败、`2` 参数错误；日志位于 `%LOCALAPPDATA%\TianGong\logs\setup.log`（超过 256 KB 自动轮转）。
+- **版本更新**：设置页「版本更新」可检查最新 Release；不自动下载安装。需要回退时可从 Releases 页面手动下载历史版本覆盖安装。
+- 安装包默认**未使用商业代码签名证书**，首次运行可能弹出 SmartScreen 提示；请先核对 Release 页面公布的 SHA256。仓库预备了 `TG_CERT_PFX_BASE64` / `TG_CERT_PFX_PASSWORD` Secrets 与 `signtool` 自动签名钩子，配置受信任证书后自动签名（不会生成或使用自签证书冒充可信签名）。
 
 ## 直接运行
 
-下载仓库根目录的 `天工工作台.exe` 即可运行（普通权限启动，不触发 UAC；操控管理员窗口时才需要以管理员身份运行）；相同目录需保留 `脚本库\`。程序版本号 4.0.0.0，文件属性包含产品名、公司、版权与版本信息。
+下载仓库根目录的 `天工工作台.exe` 即可运行（普通权限启动，不触发 UAC；设置页可一键以管理员身份重启来操控管理员窗口）；相同目录需保留 `脚本库\`。程序版本号 4.1.0.0，文件属性包含产品名、公司、版权与版本信息。
 
 配置保存在 `%APPDATA%\TianGong\config.ini`，运行日志写入 `%TEMP%\TianGong.log`。
 
@@ -40,36 +45,45 @@
 
 ![脚本库](screenshots/dark-library.png)
 
+| 设置（含运行权限 / 版本更新卡片） | 脚本编辑器 |
+| --- | --- |
+| ![设置](screenshots/dark-settings.png) | ![脚本编辑器](screenshots/dark-editor.png) |
+
 ## 目录结构
 
 ```
-├─ 天工工作台.exe         可直接运行的 v4.0 主程序（asInvoker + 版本资源）
-├─ 源码/现代界面/         C# WPF 源码、图标、清单与 build.cmd
-├─ installer/            安装器与卸载器源码（Installer.cs）、清单、载荷打包与构建脚本
-├─ 脚本库/                Q 语言脚本（仓库内为 UTF-8 展示版）
+├─ 天工工作台.exe         可直接运行的 v4.1 主程序（asInvoker + 版本资源，由确定性构建生成）
+├─ VERSION                单一版本源（4.1.0），发布工作流强制校验
+├─ CHANGELOG.md           变更日志
+├─ release-notes/         各版本发布说明（v4.1.0.md 为 Release 正文模板）
+├─ LICENSE                MIT 许可证
+├─ THIRD-PARTY-NOTICES.txt 第三方许可（Lucide ISC、构建期 Roslyn、字体与历史脚本说明）
+├─ 源码/现代界面/         C# WPF 源码、图标、清单与 build.cmd / build-app.ps1
+├─ installer/             安装器/卸载器源码、构建脚本、端到端测试、payload 打包与 winget 清单脚本
+├─ 脚本库/                Q 语言脚本（仓库内 UTF-8 展示版，检出自动转 GBK）
 ├─ screenshots/           界面预览图
-├─ tools/                 脚本编码转换工具
-├─ .github/workflows/     自动构建并发布 Release（从源码编译、打包、计算 SHA256）
-├─ 使用说明.md            完整使用说明（含安装、升级、卸载与静默命令行）
+├─ tools/                 脚本编码转换工具（自动识别 UTF-8/GBK）
+├─ .github/workflows/     ci.yml（构建+自测+安装器 E2E）与 release.yml（不可变发布）
+├─ 使用说明.md            完整使用说明（含安装、升级、修复、卸载、权限与更新）
 └─ README.md
 ```
 
 ## 从源码编译
 
-环境：Windows 10 / 11，.NET Framework 4.x（系统自带 `csc.exe`）与 Python 3，无需 Visual Studio。
+环境：Windows 10 / 11，.NET Framework 4.x（系统自带），PowerShell 7（PowerShell 5.1 亦可），Python 3，无需 Visual Studio。
 
-- 仅编译主程序：在 `源码\现代界面\` 下运行 `build.cmd`，会在仓库根目录生成 `天工工作台.exe`。
-- 完整构建安装包：在仓库根目录执行 `pwsh installer\build-installer.ps1 -Version 4.0.0`，依次编译主程序与精简卸载器、把脚本转为 GBK 运行时编码并打入 `payload.zip`，最终在 `dist\` 生成 `TianGong-Workbench-v4.0.0-Setup.exe` 并打印 SHA256。
-- 推送 `installer/`、主程序清单/版本信息、`使用说明.md` 或 `README.md` 的改动，或手动触发 `Release Installer` 工作流，都会在 GitHub Actions 中重新构建并把安装包、`SHA256SUMS.txt` 与更新说明发布到 `v4.0.0` Release。
+- 仅编译主程序：在 `源码\现代界面\` 下运行 `build.cmd`（调用 `build-app.ps1`），会用固定版本 Roslyn 确定性编译并更新仓库根目录的 `天工工作台.exe`。
+- 完整构建安装包：在仓库根目录执行 `pwsh installer\build-installer.ps1`，自动读取 `VERSION`、下载并校验 Roslyn 3.11.0（也支持 `-SourceZip` 离线指定）、编译主程序与卸载助手、把脚本统一为 GBK + CRLF 并打入确定性 `payload.zip`，最终在 `dist\` 生成 `TianGong-Workbench-v4.1.0-Setup.exe`、`SHA256SUMS.txt` 并打印 SHA256。
+- 测试：`pwsh installer\test-installer.ps1`（使用 `TIANGONG_TEST_ROOT` 沙盒，不触碰真实桌面/注册表/开始菜单）；主程序自测：`天工工作台.exe --selftest <报告路径> 脚本库`（34 项）。
+- 生成 winget 清单：`pwsh installer\make-winget-manifest.ps1`，输出 `dist\TianGong-Workbench-v4.1.0-winget.zip`。
+- 发布：推送 `VERSION`、`installer/`、源码、脚本库、使用说明或发布说明的改动到 `main`（或手动触发 `Release Installer`）。工作流会做版本一致性检查、确定性构建、核对仓库主程序哈希、二次构建比对、自测、安装器 E2E，然后**仅在 tag 与 Release 都不存在时**创建发布；已存在则跳过，绝不覆盖资产或移动标签。新版本需提升 `VERSION` 并新增 `release-notes/vX.Y.Z.md`。
+- 可选代码签名：配置仓库 Secrets `TG_CERT_PFX_BASE64`（PFX 的 Base64）与 `TG_CERT_PFX_PASSWORD`；工作流在一次性 runner 中导入证书并用 `signtool` 签名后清理。
 
-> 脚本库说明：程序运行时按旧版 Q 格式（GBK + CRLF）读写 `.Q` 文件；仓库中的脚本转为 UTF-8 便于在线阅读。克隆后若需直接运行仓库内脚本，先在仓库根目录执行 `tools\convert-scripts-to-gbk.ps1` 转回 GBK（安装器构建脚本会自动处理载荷中的脚本编码）。
+> 脚本编码说明：Q 加载器与编码工具都会自动识别 UTF-8 / GBK；`.gitattributes` 让仓库内脚本保持 UTF-8 便于阅读，Windows 检出自动转 GBK + CRLF。安装器构建脚本同样会自动规范化为 GBK + CRLF，无需手动转码。
 
 ## 界面与素材
 
 - 主题：夜穹鎏金（深空墨蓝 / 香槟金），支持浅色主题与自定义色号。
-- 图标：[Lucide](https://lucide.dev/) 开源矢量图标（ISC License）。
-- 字体：Noto Serif SC / 微软雅黑 UI / Cascadia Mono。
-
----
-
-最新发布与校验值以 [Releases](https://github.com/dream07218/tiangong-workbench/releases) 页面为准。
+- 图标：[Lucide](https://lucide.dev/) 开源矢量图标（ISC License，许可全文见 `THIRD-PARTY-NOTICES.txt`）。
+- 字体：Noto Serif SC / 微软雅黑 UI / Cascadia Mono（调用系统字体，不分发字体文件）。
+- 界面语言：目前仅简体中文。

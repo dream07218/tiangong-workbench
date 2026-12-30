@@ -16,45 +16,119 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.0.0 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.0 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.0.0 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.0 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.0.0.0")]
-[assembly: AssemblyFileVersion("4.0.0.0")]
-[assembly: AssemblyInformationalVersion("4.0.0")]
+[assembly: AssemblyVersion("4.1.0.0")]
+[assembly: AssemblyFileVersion("4.1.0.0")]
+[assembly: AssemblyInformationalVersion("4.1.0")]
 
 namespace TianGongSetup
 {
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.0.0";
+    public const string AppVersion = "4.1.0";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";
     public const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\TianGongWorkbench";
+    const string SandboxUninstallKey = @"Software\TianGongWorkbenchTest\Uninstall";
+    // 仅自动化 E2E 测试使用：设置 TIANGONG_TEST_ROOT 后，注册表、服务目录、快捷方式和日志全部重定向到沙盒，
+    // 不会改动真实安装、开始菜单或桌面；正常使用时不设置该变量，行为与生产环境完全一致。
+    public static string SandboxRoot()
+    {
+      try
+      {
+        string t = Environment.GetEnvironmentVariable("TIANGONG_TEST_ROOT");
+        if (string.IsNullOrWhiteSpace(t)) return null;
+        return Path.GetFullPath(t.Trim()).TrimEnd('\\');
+      }
+      catch { return null; }
+    }
+    public static bool InSandbox { get { return SandboxRoot() != null; } }
+    static string EffectiveUninstallKey() { return InSandbox ? SandboxUninstallKey : UninstallKey; }
     public const string ManifestName = ".tiangong-manifest.tsv";
     public const string ManifestHeader = "TIANGONG_MANIFEST_V1";
     public const string ShortcutBackupSuffix = ".tiangong-backup";
+    const string JournalFileName = "pending-install.txt";
     const string ResourceName = "payload.zip";
     const string UninstallerResource = "uninstaller.bin";
     static string SelfPath = Assembly.GetExecutingAssembly().Location;
+    public static bool AllUsersMode = false;
+    static bool _uninstallerBuild =
+#if UNINSTALLER_BUILD
+      true;
+#else
+      false;
+#endif
 
-    public static string LogPath { get { return Path.Combine(Path.GetTempPath(), "TianGongSetup.log"); } }
+    // 安装日志改放到应用数据目录（而非 %TEMP%），避免临时目录长期残留本机路径
+    public static string LogPath
+    {
+      get
+      {
+        string sb = SandboxRoot();
+        if (sb != null) return Path.Combine(sb, "logs", "setup.log");
+        string root = Environment.GetFolderPath(AllUsersMode ? Environment.SpecialFolder.CommonApplicationData : Environment.SpecialFolder.LocalApplicationData);
+        return Path.Combine(root, "TianGong", "logs", "setup.log");
+      }
+    }
 
     public static void Log(string message)
     {
       try
       {
-        File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine, Encoding.UTF8);
+        if (message != null && message.Length > 1200) message = message.Substring(0, 1200) + "…";
+        string dir = Path.GetDirectoryName(LogPath);
+        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+        // 日志轮转：超过 256 KB 时只保留一份 .old，避免长期累积本机路径信息
+        FileInfo fi = new FileInfo(LogPath);
+        if (fi.Exists && fi.Length > 256 * 1024)
+        {
+          try
+          {
+            string old = LogPath + ".old";
+            if (File.Exists(old)) File.Delete(old);
+            File.Move(LogPath, old);
+          }
+          catch { }
+        }
+        File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + (message ?? "") + Environment.NewLine, Encoding.UTF8);
       }
       catch { }
+    }
+
+    static bool IsAdministrator()
+    {
+      try
+      {
+        System.Security.Principal.WindowsIdentity id = System.Security.Principal.WindowsIdentity.GetCurrent();
+        System.Security.Principal.WindowsPrincipal p = new System.Security.Principal.WindowsPrincipal(id);
+        return p.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+      }
+      catch { return false; }
+    }
+
+    static RegistryKey UninstallRegistryRoot()
+    {
+      return AllUsersMode ? Registry.LocalMachine : Registry.CurrentUser;
+    }
+
+    public static string ServiceDir()
+    {
+      string sb = SandboxRoot();
+      if (sb != null) return Path.Combine(sb, "service");
+      string baseDir = AllUsersMode
+        ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+        : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+      return Path.Combine(baseDir, "TianGong");
     }
 
     static void SafeError(string message)
@@ -105,28 +179,58 @@ namespace TianGongSetup
 
     public static string DefaultDir()
     {
-      return @"%LOCALAPPDATA%\Programs\TianGong";
+      return AllUsersMode ? @"%ProgramFiles%\TianGong" : @"%LOCALAPPDATA%\Programs\TianGong";
     }
 
     static string UninstallerExePath()
     {
-      return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TianGong", "uninstall.exe");
+      return Path.Combine(ServiceDir(), "uninstall.exe");
+    }
+
+    static string SetupExePath()
+    {
+      return Path.Combine(ServiceDir(), "setup.exe");
+    }
+
+    static string JournalPath()
+    {
+      return Path.Combine(ServiceDir(), JournalFileName);
+    }
+
+    public static string DesktopDir()
+    {
+      string sb = SandboxRoot();
+      if (sb != null) return Path.Combine(sb, "shortcuts", "desktop");
+      return Environment.GetFolderPath(AllUsersMode ? Environment.SpecialFolder.CommonDesktopDirectory : Environment.SpecialFolder.DesktopDirectory);
+    }
+
+    public static string ProgramsDir()
+    {
+      string sb = SandboxRoot();
+      if (sb != null) return Path.Combine(sb, "shortcuts", "programs");
+      return Environment.GetFolderPath(AllUsersMode ? Environment.SpecialFolder.CommonPrograms : Environment.SpecialFolder.Programs);
     }
 
     public static string ReadInstallLocation()
     {
-      try
+      RegistryKey[] roots = AllUsersMode
+        ? new RegistryKey[] { Registry.LocalMachine, Registry.CurrentUser }
+        : new RegistryKey[] { Registry.CurrentUser, Registry.LocalMachine };
+      for (int i = 0; i < roots.Length; i++)
       {
-        using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UninstallKey))
+        try
         {
-          if (k != null)
+          using (RegistryKey k = roots[i].OpenSubKey(EffectiveUninstallKey()))
           {
-            string v = k.GetValue("InstallLocation") as string;
-            if (!string.IsNullOrEmpty(v)) return v;
+            if (k != null)
+            {
+              string v = k.GetValue("InstallLocation") as string;
+              if (!string.IsNullOrEmpty(v)) return v;
+            }
           }
         }
+        catch { }
       }
-      catch { }
       return null;
     }
 
@@ -177,8 +281,8 @@ namespace TianGongSetup
           message = "目标文件夹非空，请选择空文件夹或新文件夹。";
           return false;
         }
-        if (marker || legacy) message = "将升级此位置的现有安装，用户脚本会保留。";
-        else message = "默认安装到当前用户目录，无需管理员权限。";
+        if (marker || legacy) message = (AllUsersMode ? "将升级此位置的全用户安装，用户脚本会保留。" : "将升级此位置的现有安装，用户脚本会保留。");
+        else message = AllUsersMode ? "全用户安装：写入 Program Files，所有账户均可使用。" : "默认安装到当前用户目录，无需管理员权限。";
         return true;
       }
       catch (Exception ex)
@@ -442,9 +546,129 @@ namespace TianGongSetup
       catch (Exception ex) { Log("回滚快捷方式失败: " + lnk + " :: " + ex.Message); }
     }
 
+    // ---------- Crash recovery journal ----------
+    static void WriteJournal(string dir, string backup, string staging)
+    {
+      Directory.CreateDirectory(ServiceDir());
+      string jp = JournalPath();
+      string tmp = jp + ".tmp";
+      File.WriteAllLines(tmp, new string[] { dir, backup, staging ?? "" }, Encoding.UTF8);
+      if (File.Exists(jp)) { File.SetAttributes(jp, FileAttributes.Normal); File.Delete(jp); }
+      File.Move(tmp, jp);
+    }
+
+    static void DeleteJournal()
+    {
+      try
+      {
+        string jp = JournalPath();
+        if (File.Exists(jp)) { File.SetAttributes(jp, FileAttributes.Normal); File.Delete(jp); }
+      }
+      catch { }
+    }
+
+    static void RestoreAuxFromBackup(string backup, string backupName, string dest)
+    {
+      try
+      {
+        string b = Path.Combine(backup, backupName);
+        if (File.Exists(b))
+        {
+          Directory.CreateDirectory(Path.GetDirectoryName(dest));
+          if (File.Exists(dest)) { try { File.SetAttributes(dest, FileAttributes.Normal); } catch { } }
+          File.Copy(b, dest, true);
+        }
+        else if (File.Exists(dest))
+        {
+          File.SetAttributes(dest, FileAttributes.Normal);
+          File.Delete(dest);
+        }
+      }
+      catch (Exception ex) { Log("恢复辅助文件失败 " + dest + " :: " + ex.Message); }
+    }
+
+    /// <summary>上次安装被强制终止/断电后，下次启动时按日志回滚，避免留下半安装状态。</summary>
+    public static void RecoverPendingInstall()
+    {
+      string jp = JournalPath();
+      if (!File.Exists(jp)) return;
+      try
+      {
+        string[] lines = File.ReadAllLines(jp, Encoding.UTF8);
+        if (lines.Length < 2) { DeleteJournal(); return; }
+        string dir = lines[0];
+        string backup = lines[1];
+        string staging = lines.Length >= 3 ? lines[2] : "";
+        if (!Directory.Exists(backup)) { DeleteJournal(); return; }
+        if (!string.IsNullOrEmpty(staging) && Directory.Exists(staging))
+        {
+          string tempRoot = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
+          string sf = Path.GetFullPath(staging);
+          if (sf.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) && Path.GetFileName(sf).StartsWith("TianGongStage-", StringComparison.OrdinalIgnoreCase))
+          { try { Directory.Delete(sf, true); } catch { } }
+        }
+        string backupFull = Path.GetFullPath(backup).TrimEnd('\\') + "\\";
+        string createdList = Path.Combine(backup, "__created.txt");
+        if (File.Exists(createdList))
+        {
+          foreach (string raw in File.ReadAllLines(createdList, Encoding.UTF8))
+          {
+            string rel = NormalizeRel(raw);
+            if (rel == null) continue;
+            string dest = Path.Combine(dir, rel);
+            try
+            {
+              if (IsPathInside(dest, dir) && File.Exists(dest))
+              {
+                File.SetAttributes(dest, FileAttributes.Normal);
+                File.Delete(dest);
+              }
+            }
+            catch { }
+          }
+        }
+        string[] backed = Directory.GetFiles(backup, "*", SearchOption.AllDirectories);
+        for (int i = 0; i < backed.Length; i++)
+        {
+          string full = Path.GetFullPath(backed[i]);
+          if (!full.StartsWith(backupFull, StringComparison.OrdinalIgnoreCase)) continue;
+          string rel = full.Substring(backupFull.Length);
+          if (rel.StartsWith("__", StringComparison.Ordinal)) continue;
+          string dest = Path.Combine(dir, rel);
+          try
+          {
+            if (!IsPathInside(dest, dir)) continue;
+            Directory.CreateDirectory(Path.GetDirectoryName(dest));
+            if (File.Exists(dest)) { try { File.SetAttributes(dest, FileAttributes.Normal); } catch { } }
+            File.Copy(full, dest, true);
+          }
+          catch (Exception ex) { Log("恢复文件失败 " + rel + " :: " + ex.Message); }
+        }
+        string mb = Path.Combine(backup, "__manifest.tsv");
+        string manifestPath = Path.Combine(dir, ManifestName);
+        try
+        {
+          if (File.Exists(manifestPath)) { File.SetAttributes(manifestPath, FileAttributes.Normal); File.Delete(manifestPath); }
+          if (File.Exists(mb)) { Directory.CreateDirectory(dir); File.Copy(mb, manifestPath, true); }
+        }
+        catch { }
+        RestoreAuxFromBackup(backup, "__uninstaller.exe", UninstallerExePath());
+        RestoreAuxFromBackup(backup, "__setup.exe", SetupExePath());
+        RestoreOneShortcut(Path.Combine(DesktopDir(), AppName + ".lnk"), Path.Combine(backup, "__shortcuts", "desktop.lnk"), File.Exists(Path.Combine(backup, "__shortcuts", "desktop.lnk")), dir);
+        RestoreOneShortcut(Path.Combine(ProgramsDir(), AppName, AppName + ".lnk"), Path.Combine(backup, "__shortcuts", "menu.lnk"), File.Exists(Path.Combine(backup, "__shortcuts", "menu.lnk")), dir);
+        Log("已恢复上次中断的安装: " + dir);
+        DeleteJournal();
+        try { Directory.Delete(backup, true); } catch { }
+      }
+      catch (Exception ex) { Log("恢复中断安装失败: " + ex.Message); }
+    }
+
     // ---------- Install ----------
     public static void Install(string rawDir, bool desktopShortcut, bool repairMode, Action<string, int> progress)
     {
+      if (AllUsersMode && !IsAdministrator())
+        throw new InvalidOperationException("全用户安装需要管理员权限，请右键以管理员身份运行安装程序后再使用 --all-users。");
+      RecoverPendingInstall();
       string dir = NormalizeDir(rawDir);
       Log("开始安装: " + dir + " desktop=" + desktopShortcut + " repair=" + repairMode);
       if (File.Exists(dir)) throw new InvalidOperationException("该路径是一个文件，请选择文件夹。");
@@ -474,6 +698,8 @@ namespace TianGongSetup
       bool rollbackNeeded = false;
       bool helperChanged = false;
       bool helperExistedBefore = false;
+      bool setupChanged = false;
+      bool setupExistedBefore = false;
       try
       {
         long payloadBytes = ExtractPayloadToStaging(staging, progress);
@@ -532,6 +758,18 @@ namespace TianGongSetup
         string manifestBackup = Path.Combine(backup, "__manifest.tsv");
         if (File.Exists(manifestPath)) File.Copy(manifestPath, manifestBackup, true);
 
+        // 卸载助手与修复安装入口放在安装目录之外，卸载时才能真正同步删除整个安装目录
+        string uninstPath = UninstallerExePath();
+        string setupPath = SetupExePath();
+        if (IsPathInside(uninstPath, dir) || IsPathInside(setupPath, dir) || SamePath(Path.GetDirectoryName(uninstPath), dir))
+          throw new InvalidOperationException("请选择其他文件夹：该位置与安装程序/卸载程序目录冲突。");
+        helperExistedBefore = File.Exists(uninstPath);
+        if (helperExistedBefore) File.Copy(uninstPath, Path.Combine(backup, "__uninstaller.exe"), true);
+        setupExistedBefore = File.Exists(setupPath) && !SamePath(SelfPath, setupPath);
+        if (setupExistedBefore) File.Copy(setupPath, Path.Combine(backup, "__setup.exe"), true);
+
+        // 先落盘恢复日志，再开始修改安装目录；即使断电或进程被强杀，下次启动也能自动回滚
+        WriteJournal(dir, backup, staging);
         rollbackNeeded = true;
         int step = 0;
         int totalSteps = payloadFiles.Count + 2;
@@ -554,7 +792,11 @@ namespace TianGongSetup
               File.SetAttributes(b, FileAttributes.Normal);
               if (!replacedFiles.Contains(rel)) replacedFiles.Add(rel);
             }
-            else if (!createdFiles.Contains(rel)) createdFiles.Add(rel);
+            else if (!createdFiles.Contains(rel))
+            {
+              createdFiles.Add(rel);
+              File.AppendAllText(Path.Combine(backup, "__created.txt"), rel + "\n", Encoding.UTF8);
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(dest));
             if (File.Exists(dest)) { try { File.SetAttributes(dest, FileAttributes.Normal); } catch { } }
             File.Copy(src, dest, true);
@@ -568,26 +810,24 @@ namespace TianGongSetup
           }
         }
 
-        // 卸载助手放在安装目录之外，卸载时才能真正同步删除整个安装目录
-        string uninstPath = UninstallerExePath();
-        if (IsPathInside(uninstPath, dir) || SamePath(Path.GetDirectoryName(uninstPath), dir))
-          throw new InvalidOperationException("请选择其他文件夹：该位置与卸载程序目录冲突。");
+        // 写入精简卸载助手与修复安装入口副本（都在安装目录之外）
         byte[] uninstBytes;
         using (Stream us = Assembly.GetExecutingAssembly().GetManifestResourceStream(UninstallerResource))
         {
           if (us == null) throw new InvalidOperationException("安装包缺少卸载程序资源。");
           using (MemoryStream ms = new MemoryStream()) { us.CopyTo(ms); uninstBytes = ms.ToArray(); }
         }
-        string helperBackup = Path.Combine(backup, "__uninstaller.exe");
-        helperExistedBefore = File.Exists(uninstPath);
-        if (helperExistedBefore)
-        {
-          File.Copy(uninstPath, helperBackup, true);
-          File.SetAttributes(uninstPath, FileAttributes.Normal);
-        }
         helperChanged = true;
+        if (helperExistedBefore) { try { File.SetAttributes(uninstPath, FileAttributes.Normal); } catch { } }
         Directory.CreateDirectory(Path.GetDirectoryName(uninstPath));
         File.WriteAllBytes(uninstPath, uninstBytes);
+        if (!SamePath(SelfPath, setupPath))
+        {
+          setupChanged = true;
+          if (setupExistedBefore) { try { File.SetAttributes(setupPath, FileAttributes.Normal); } catch { } }
+          Directory.CreateDirectory(Path.GetDirectoryName(setupPath));
+          File.Copy(SelfPath, setupPath, true);
+        }
         step++;
         if (progress != null) progress("正在登记安装清单…", 50 + (int)(step * 32L / totalSteps));
 
@@ -623,8 +863,8 @@ namespace TianGongSetup
         if (progress != null) progress("正在配置快捷方式…", 88);
         string prevDir = ReadInstallLocation();
 
-        string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk");
-        string menuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName);
+        string deskLnk = Path.Combine(DesktopDir(), AppName + ".lnk");
+        string menuDir = Path.Combine(ProgramsDir(), AppName);
         string menuLnk = Path.Combine(menuDir, AppName + ".lnk");
         string shortcutSnapshotDir = Path.Combine(backup, "__shortcuts");
         string deskSnap = Path.Combine(shortcutSnapshotDir, "desktop.lnk");
@@ -650,7 +890,7 @@ namespace TianGongSetup
           try { sizeBytes += new FileInfo(Path.Combine(dir, kv.Key)).Length; } catch { }
         }
         long sizeKb = Math.Max(1, sizeBytes / 1024);
-        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(UninstallKey))
+        using (RegistryKey k = UninstallRegistryRoot().CreateSubKey(EffectiveUninstallKey()))
         {
           k.SetValue("DisplayName", AppName);
           k.SetValue("DisplayVersion", AppVersion);
@@ -659,13 +899,16 @@ namespace TianGongSetup
           k.SetValue("DisplayIcon", Path.Combine(dir, AppExe) + ",0");
           k.SetValue("UninstallString", "\"" + uninstPath + "\" --uninstall");
           k.SetValue("QuietUninstallString", "\"" + uninstPath + "\" --silent-uninstall " + "\"" + dir + "\"");
-          k.SetValue("NoModify", 1, RegistryValueKind.DWord);
-          k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+          // 在系统「已安装的应用」中提供“修改/修复”入口：打开安装向导并预选修复安装
+          k.SetValue("ModifyPath", "\"" + setupPath + "\" " + (AllUsersMode ? "--all-users " : "") + "--repair-ui " + QuoteArg(dir));
+          try { k.DeleteValue("NoModify", false); k.DeleteValue("NoRepair", false); } catch { }
           k.SetValue("EstimatedSize", (int)Math.Min(int.MaxValue, sizeKb), RegistryValueKind.DWord);
           k.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"));
+          k.SetValue("InstallSource", Path.GetDirectoryName(SelfPath) ?? "");
           k.SetValue("URLInfoAbout", ProjectUrl);
           k.SetValue("HelpLink", ProjectUrl);
           k.SetValue("Comments", "天工 · 自动化工作台");
+          k.SetValue("TianGongScope", AllUsersMode ? "all" : "user", RegistryValueKind.String);
         }
 
         // 安装到新目录时清理旧位置的官方文件（用户文件保留）
@@ -680,6 +923,7 @@ namespace TianGongSetup
           catch (Exception ex) { Log("清理旧安装目录失败: " + ex.Message); }
         }
 
+        DeleteJournal();
         rollbackNeeded = false;
         Log("安装完成: " + dir + " 文件=" + newManifest.Files.Count + " 保留用户脚本=" + preservedScripts + " 修复=" + repairMode);
         if (progress != null)
@@ -743,7 +987,22 @@ namespace TianGongSetup
               }
               catch { }
             }
+            if (setupChanged)
+            {
+              try
+              {
+                string sp = SetupExePath();
+                if (setupExistedBefore && File.Exists(Path.Combine(backup, "__setup.exe")))
+                {
+                  Directory.CreateDirectory(Path.GetDirectoryName(sp));
+                  File.Copy(Path.Combine(backup, "__setup.exe"), sp, true);
+                }
+                else if (File.Exists(sp)) { File.SetAttributes(sp, FileAttributes.Normal); File.Delete(sp); }
+              }
+              catch { }
+            }
             Log("已回滚未完成的安装。");
+            DeleteJournal();
           }
           catch (Exception rex) { Log("回滚失败: " + rex.Message); }
         }
@@ -752,7 +1011,8 @@ namespace TianGongSetup
       finally
       {
         try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
-        try { if (Directory.Exists(backup)) Directory.Delete(backup, true); } catch { }
+        // 仅当恢复日志已消失（安装成功或回滚完成）才清理备份；否则留给下次启动自动恢复
+        try { if (Directory.Exists(backup) && !File.Exists(JournalPath())) Directory.Delete(backup, true); } catch { }
       }
     }
 
@@ -825,9 +1085,9 @@ namespace TianGongSetup
       Log("开始卸载: " + dir);
       EnsureAppNotRunning();
       if (progress != null) progress("正在移除快捷方式…", 5);
-      string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk");
+      string deskLnk = Path.Combine(DesktopDir(), AppName + ".lnk");
       RemoveShortcutIfOurs(deskLnk, dir);
-      string menuDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName);
+      string menuDir = Path.Combine(ProgramsDir(), AppName);
       string menuLnk = Path.Combine(menuDir, AppName + ".lnk");
       RemoveShortcutIfOurs(menuLnk, dir);
       try
@@ -843,14 +1103,16 @@ namespace TianGongSetup
         preserved = RemoveManifestFiles(dir, progress, out preserved);
       }
       if (progress != null) progress("正在清理注册表…", 78);
-      try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
+      try { Registry.CurrentUser.DeleteSubKeyTree(EffectiveUninstallKey(), false); } catch { }
+      try { Registry.LocalMachine.DeleteSubKeyTree(EffectiveUninstallKey(), false); } catch { }
 
       if (progress != null) progress("正在完成卸载…", 90);
       string self = SelfPath;
       string dirArg = dir.TrimEnd('\\');
       string helperDir = "";
       try { helperDir = Path.GetDirectoryName(self) ?? ""; } catch { }
-      string cmd = "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"" + self + "\" >nul 2>nul & rmdir \"" + helperDir + "\" >nul 2>nul & rmdir \"" + dirArg + "\" >nul 2>nul";
+      string setupCopy = Path.Combine(helperDir, "setup.exe");
+      string cmd = "/c ping 127.0.0.1 -n 2 >nul & del /f /q \"" + setupCopy + "\" >nul 2>nul & del /f /q \"" + self + "\" >nul 2>nul & rmdir \"" + helperDir + "\" >nul 2>nul & rmdir \"" + dirArg + "\" >nul 2>nul";
       try
       {
         ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", cmd);
@@ -883,6 +1145,14 @@ namespace TianGongSetup
     {
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
+      try
+      {
+        string helperDir = Path.GetDirectoryName(SelfPath) ?? "";
+        string commonDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "TianGong");
+        if (SamePath(helperDir, commonDir)) AllUsersMode = true;
+      }
+      catch { }
+      RecoverPendingInstall();
       string mode = args.Length > 0 ? args[0] : "--uninstall";
 
       if (mode == "--silent-uninstall")
@@ -932,6 +1202,14 @@ namespace TianGongSetup
     {
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
+      bool allUsers = false;
+      for (int i = 0; i < args.Length; i++)
+        if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase)) allUsers = true;
+      AllUsersMode = allUsers;
+      bool forceHc = false;
+      for (int i = 0; i < args.Length; i++) if (args[i] == "--hc") forceHc = true;
+      InstallerForm.ApplySystemPalette(forceHc || SystemInformation.HighContrast);
+      RecoverPendingInstall();
 
 #if DEV_TOOLS
       if (args.Length >= 2 && args[0] == "--test-extract")
@@ -975,11 +1253,40 @@ namespace TianGongSetup
       }
 #endif
 
+      if (args.Length >= 1 && args[0] == "--repair-ui")
+      {
+        try
+        {
+          if (args.Length < 2) throw new ArgumentException("用法：Setup.exe --repair-ui <目录>");
+          string rdir = NormalizeDir(args[1]);
+          if (!File.Exists(Path.Combine(rdir, ManifestName)))
+            throw new InvalidOperationException("该目录不是已安装的天工工作台，无法启动修复。");
+          if (AllUsersMode && !IsAdministrator())
+          {
+            // 系统“修改”入口为普通权限，这里通过 UAC 重新打开自身完成全用户修复
+            try
+            {
+              ProcessStartInfo ep = new ProcessStartInfo(SelfPath, "--all-users --repair-ui " + QuoteArg(rdir));
+              ep.UseShellExecute = true; ep.Verb = "runas";
+              Process.Start(ep);
+              return 0;
+            }
+            catch { SafeError("全用户修复需要管理员权限。"); return 1; }
+          }
+          Application.Run(new InstallerForm(false, null, rdir, true));
+          return 0;
+        }
+        catch (Exception ex)
+        {
+          SafeError(ex.Message);
+          return 2;
+        }
+      }
       if (args.Length >= 1 && args[0] == "--silent-install")
       {
         try
         {
-          if (args.Length < 2) throw new ArgumentException("用法：Setup.exe --silent-install <目录> [--no-desktop] [--repair]");
+          if (args.Length < 2) throw new ArgumentException("用法：Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]");
           string dir = args[1];
           bool desktop = true;
           bool repair = false;
@@ -987,6 +1294,7 @@ namespace TianGongSetup
           {
             if (string.Equals(args[i], "--no-desktop", StringComparison.OrdinalIgnoreCase)) desktop = false;
             else if (string.Equals(args[i], "--repair", StringComparison.OrdinalIgnoreCase)) repair = true;
+            else if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase)) { }
             else throw new ArgumentException("未知参数：" + args[i]);
           }
           Install(dir, desktop, repair, null);
@@ -1001,7 +1309,17 @@ namespace TianGongSetup
       }
       if (args.Length >= 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "/?"))
       {
-        MessageBox.Show("天工工作台 安装程序\n\n用法：Setup.exe\n      Setup.exe --silent-install <目录> [--no-desktop] [--repair]\n\n静默安装返回码：0 成功，1 失败，2 参数错误", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        MessageBox.Show("天工工作台 安装程序\n\n用法：Setup.exe\n      Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]\n      Setup.exe --all-users                 （管理员：为所有用户安装到 Program Files）\n      Setup.exe --repair-ui <目录>          （打开修复向导）\n\n静默安装返回码：0 成功，1 失败，2 参数错误", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return 0;
+      }
+      if (args.Length >= 1 && args[0] == "--all-users")
+      {
+        if (!IsAdministrator())
+        {
+          SafeError("全用户安装需要管理员权限，请右键以管理员身份运行安装程序。");
+          return 1;
+        }
+        Application.Run(new InstallerForm(false, null));
         return 0;
       }
       if (args.Length >= 1 && args[0].StartsWith("--"))
@@ -1115,10 +1433,12 @@ namespace TianGongSetup
   class GoldBar : Control
   {
     int _value;
+    public static bool HighContrast = false;
     public GoldBar()
     {
       SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
-      BackColor = Color.FromArgb(11, 17, 28);
+      HighContrast = InstallerForm.HcMode || SystemInformation.HighContrast;
+      BackColor = HighContrast ? SystemColors.Control : Color.FromArgb(11, 17, 28);
       Height = 6;
     }
     public int Value { get { return _value; } set { _value = Math.Max(0, Math.Min(100, value)); Invalidate(); } }
@@ -1126,6 +1446,22 @@ namespace TianGongSetup
     {
       e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
       Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+      if (HighContrast)
+      {
+        using (SolidBrush bg = new SolidBrush(SystemColors.Window))
+        using (Pen frame = new Pen(SystemColors.WindowText, 1f))
+        {
+          e.Graphics.FillRectangle(bg, ClientRectangle);
+          e.Graphics.DrawRectangle(frame, 0, 0, Width - 1, Height - 1);
+        }
+        if (_value > 0)
+        {
+          int w = Math.Max(2, (int)(Width * (_value / 100.0)));
+          using (SolidBrush fg = new SolidBrush(SystemColors.Highlight))
+            e.Graphics.FillRectangle(fg, 1, 1, Math.Max(0, w - 2), Height - 2);
+        }
+        return;
+      }
       using (GraphicsPath p = Round(r, Height))
       using (SolidBrush b = new SolidBrush(Color.FromArgb(28, 42, 66)))
         e.Graphics.FillPath(b, p);
@@ -1154,18 +1490,39 @@ namespace TianGongSetup
 
   class InstallerForm : Form
   {
-    static readonly Color Bg = Color.FromArgb(11, 17, 28);
-    static readonly Color PanelBg = Color.FromArgb(16, 25, 41);
-    static readonly Color FieldBg = Color.FromArgb(12, 20, 34);
-    static readonly Color Line = Color.FromArgb(38, 52, 77);
-    static readonly Color Gold = Color.FromArgb(231, 183, 92);
-    static readonly Color TextCol = Color.FromArgb(232, 238, 246);
-    static readonly Color Muted = Color.FromArgb(139, 151, 171);
-    static readonly Color Green = Color.FromArgb(88, 201, 154);
-    static readonly Color ErrorCol = Color.FromArgb(230, 110, 120);
+    static Color Bg = Color.FromArgb(11, 17, 28);
+    static Color PanelBg = Color.FromArgb(16, 25, 41);
+    static Color FieldBg = Color.FromArgb(12, 20, 34);
+    static Color Line = Color.FromArgb(38, 52, 77);
+    static Color Gold = Color.FromArgb(231, 183, 92);
+    static Color TextCol = Color.FromArgb(232, 238, 246);
+    static Color Muted = Color.FromArgb(139, 151, 171);
+    static Color Green = Color.FromArgb(88, 201, 154);
+    static Color ErrorCol = Color.FromArgb(230, 110, 120);
+    static bool Hc = false;
+    public static bool HcMode { get { return Hc; } }
+
+    // 高对比度模式下改用 Windows 系统色，保证可读性与可访问性
+    public static void ApplySystemPalette() { ApplySystemPalette(SystemInformation.HighContrast); }
+    public static void ApplySystemPalette(bool hc)
+    {
+      Hc = hc;
+      if (!Hc) return;
+      Bg = SystemColors.Window;
+      PanelBg = SystemColors.Control;
+      FieldBg = SystemColors.Window;
+      Line = SystemColors.WindowText;
+      Gold = SystemColors.Highlight;
+      TextCol = SystemColors.WindowText;
+      Muted = SystemColors.GrayText;
+      Green = SystemColors.HotTrack;
+      ErrorCol = Color.FromArgb(170, 0, 0);
+    }
 
     readonly bool _uninstallMode;
     readonly float _scale = 1f;
+    readonly string _dirOverride;
+    readonly bool _repairPreset;
     bool _busy, _done;
     string _installedDir;
     TextBox _pathBox;
@@ -1183,8 +1540,13 @@ namespace TianGongSetup
     int S(float px) { return (int)Math.Round(px * _scale); }
 
     public InstallerForm(bool uninstall, string uninstallDir)
+      : this(uninstall, uninstallDir, null, false) { }
+
+    public InstallerForm(bool uninstall, string uninstallDir, string initialDirOverride, bool repairPreset)
     {
       _uninstallMode = uninstall;
+      _dirOverride = initialDirOverride;
+      _repairPreset = repairPreset && !uninstall;
       float dpi = 96f;
       try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX; } catch { }
       Rectangle wa = Screen.PrimaryScreen.WorkingArea;
@@ -1258,16 +1620,19 @@ namespace TianGongSetup
       b.FlatStyle = FlatStyle.Flat;
       b.FlatAppearance.BorderSize = 0;
       b.BackColor = primary ? Gold : PanelBg;
-      b.ForeColor = primary ? Bg : TextCol;
+      b.ForeColor = primary ? (Hc ? SystemColors.HighlightText : Bg) : TextCol;
       b.Cursor = Cursors.Hand;
       b.Bounds = new Rectangle(S(x), S(y), S(w), S(h));
       b.TabStop = true;
       b.UseVisualStyleBackColor = false;
-      b.MouseEnter += delegate { if (b.Enabled) b.BackColor = primary ? Color.FromArgb(246, 211, 138) : Color.FromArgb(26, 39, 61); };
-      b.MouseLeave += delegate { if (b.Enabled) b.BackColor = primary ? Gold : PanelBg; };
-      b.GotFocus += delegate { if (b.Enabled) b.BackColor = primary ? Color.FromArgb(246, 211, 138) : Color.FromArgb(26, 39, 61); };
-      b.LostFocus += delegate { if (b.Enabled) b.BackColor = primary ? Gold : PanelBg; };
-      b.EnabledChanged += delegate { b.BackColor = b.Enabled ? (primary ? Gold : PanelBg) : Color.FromArgb(22, 32, 50); };
+      Color hoverBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Color.FromArgb(246, 211, 138) : Color.FromArgb(26, 39, 61));
+      Color idleBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Gold : PanelBg);
+      Color disabledBg = Hc ? SystemColors.Control : Color.FromArgb(22, 32, 50);
+      b.MouseEnter += delegate { if (b.Enabled) b.BackColor = hoverBg; };
+      b.MouseLeave += delegate { if (b.Enabled) b.BackColor = idleBg; };
+      b.GotFocus += delegate { if (b.Enabled) b.BackColor = hoverBg; };
+      b.LostFocus += delegate { if (b.Enabled) b.BackColor = idleBg; };
+      b.EnabledChanged += delegate { b.BackColor = b.Enabled ? idleBg : disabledBg; };
       Controls.Add(b);
       return b;
     }
@@ -1277,9 +1642,10 @@ namespace TianGongSetup
       string existing = Program.ReadInstallLocation();
       string initialDir = _uninstallMode
         ? (uninstallDir ?? existing ?? Program.DefaultDir())
-        : (!string.IsNullOrEmpty(existing) ? existing : Program.DefaultDir());
+        : (!string.IsNullOrEmpty(_dirOverride) ? _dirOverride
+          : (Program.AllUsersMode ? Program.DefaultDir() : (!string.IsNullOrEmpty(existing) ? existing : Program.DefaultDir())));
 
-      MakeLabel("天工工作台", 19, Color.FromArgb(244, 247, 252), FontStyle.Bold, 86, 22, 230, 34);
+      MakeLabel("天工工作台", 19, Hc ? TextCol : Color.FromArgb(244, 247, 252), FontStyle.Bold, 86, 22, 230, 34);
       MakeLabel("TIANGONG · AUTOMATION SUITE", 8.5f, Gold, FontStyle.Bold, 88, 56, 320, 18);
       Label badge = MakeLabel("v" + Program.AppVersion, 8.5f, Gold, FontStyle.Bold, 466, 28, 68, 24);
       badge.BackColor = PanelBg; badge.TextAlign = ContentAlignment.MiddleCenter;
@@ -1294,12 +1660,19 @@ namespace TianGongSetup
       _closeBtn.Font = UiFont(13f, FontStyle.Regular);
       _closeBtn.BackColor = Bg; _closeBtn.ForeColor = Muted;
       _closeBtn.AccessibleName = "关闭";
+      _closeBtn.AccessibleDescription = "关闭安装向导";
+      _primaryBtn.AccessibleName = _uninstallMode ? "卸载" : (_repairPreset ? "开始修复" : "安装");
+      _primaryBtn.AccessibleDescription = _uninstallMode ? "开始卸载天工工作台" : "按当前设置安装或修复天工工作台";
+      _cancelBtn.AccessibleName = "取消";
+      _cancelBtn.AccessibleDescription = "取消并关闭向导";
+      _browseBtn.AccessibleName = "浏览";
+      _browseBtn.AccessibleDescription = "选择安装文件夹";
       _closeBtn.MouseEnter += delegate { _closeBtn.ForeColor = Gold; };
       _closeBtn.MouseLeave += delegate { _closeBtn.ForeColor = Muted; };
       _closeBtn.Click += delegate { if (!_busy) Close(); };
 
-      MakeLabel(_uninstallMode ? "卸载向导" : "安装向导", 9.5f, Gold, FontStyle.Bold, 28, 108, 140, 20);
-      MakeLabel(_uninstallMode ? "确定要移除天工工作台吗？" : "选择安装位置，然后点击「安装」。", 10.5f, TextCol, FontStyle.Regular, 28, 128, 524, 22);
+      MakeLabel(_uninstallMode ? "卸载向导" : (_repairPreset ? "修复安装" : "安装向导"), 9.5f, Gold, FontStyle.Bold, 28, 108, 140, 20);
+      MakeLabel(_uninstallMode ? "确定要移除天工工作台吗？" : (_repairPreset ? "将按官方文件修复当前安装，并保留你修改过的脚本。" : "选择安装位置，然后点击「安装」。"), 10.5f, TextCol, FontStyle.Regular, 28, 128, 524, 24);
       MakeLabel("安装位置", 8.8f, Muted, FontStyle.Regular, 28, 162, 120, 18);
 
       Panel pathHost = new Panel();
@@ -1313,6 +1686,7 @@ namespace TianGongSetup
       _pathBox.Font = UiFont(9.5f, FontStyle.Regular);
       _pathBox.Text = initialDir;
       _pathBox.AccessibleName = "安装位置";
+      _pathBox.AccessibleDescription = "天工工作台的安装文件夹；卸载时显示要移除的安装位置。";
       _pathBox.Bounds = new Rectangle(S(2), S(2), S(426), S(30));
       _pathBox.Enter += delegate { if (!_uninstallMode) pathHost.BackColor = Gold; };
       _pathBox.Leave += delegate { pathHost.BackColor = Line; };
@@ -1345,10 +1719,14 @@ namespace TianGongSetup
 
       _deskCheck = MakeCheckBox("创建桌面快捷方式", 28, 256, 260);
       _deskCheck.Checked = true;
+      _deskCheck.AccessibleName = "创建桌面快捷方式";
       _launchCheck = MakeCheckBox("安装完成后立即启动天工工作台", 28, 280, 340);
-      _launchCheck.Checked = true;
+      _launchCheck.Checked = !_repairPreset;
+      _launchCheck.AccessibleName = "安装完成后立即启动天工工作台";
       _repairCheck = MakeCheckBox("覆盖已有内置脚本（修复安装）", 28, 304, 360);
-      _repairCheck.Checked = false;
+      _repairCheck.Checked = _repairPreset;
+      _repairCheck.AccessibleName = "覆盖已有内置脚本（修复安装）";
+      _repairCheck.AccessibleDescription = "勾选后用安装包内的官方脚本覆盖同名内置脚本，保留用户自己新增的文件。";
 
       if (_uninstallMode)
       {
@@ -1366,7 +1744,7 @@ namespace TianGongSetup
       _bar.Bounds = new Rectangle(S(28), S(354), S(524), S(6));
       Controls.Add(_bar);
 
-      _primaryBtn = MakeButton(_uninstallMode ? "卸载" : "安装", true, 410, 372, 142, 38);
+      _primaryBtn = MakeButton(_uninstallMode ? "卸载" : (_repairPreset ? "开始修复" : "安装"), true, 410, 372, 142, 38);
       _cancelBtn = MakeButton("取消", false, 326, 372, 72, 38);
       _primaryBtn.Click += delegate { OnPrimary(); };
       _cancelBtn.Click += delegate { if (!_busy) Close(); };
@@ -1556,6 +1934,7 @@ namespace TianGongSetup
     {
       base.OnPaint(e);
       e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+      if (Hc) return;
       using (Pen p = new Pen(Color.FromArgb(58, 48, 33), 1f))
         e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
       using (Pen p = new Pen(Line, 1f))

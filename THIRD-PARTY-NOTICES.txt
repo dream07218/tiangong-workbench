@@ -1,0 +1,40 @@
+天工工作台 · 第三方组件与素材许可声明
+==========================================
+
+本项目以 MIT License 发布（见仓库根目录 LICENSE）。以下第三方组件的许可条款同时适用于对应部分：
+
+1. Lucide 图标（源码/现代界面/LucideIcons.cs 内嵌的 SVG path）
+------------------------------------------------------------------
+项目：Lucide — https://lucide.dev/ （lucide-static 1.97.0）
+许可：ISC License
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+2. Microsoft.Net.Compilers 3.11.0（仅构建期使用，不随安装包分发）
+------------------------------------------------------------------
+用途：installer/fetch-roslyn.ps1 下载并校验的 Roslyn csc.exe，用于确定性编译。
+许可：MIT License — https://github.com/dotnet/roslyn/blob/main/LICENSE.TXT
+
+3. 字体
+-------
+程序只引用系统字体名（Noto Serif SC / Microsoft YaHei UI / Cascadia Mono），
+不随安装包或仓库分发任何字体文件。若用户自行安装 Noto Serif SC，其许可为 SIL Open Font License 1.1。
+
+4. 脚本库来源说明
+-----------------
+脚本库/ 中的旧版按键精灵 Q 脚本为历史迁移内容，仅作兼容演示与自测样例。
+除明确标注外，本项目不对其主张独占权利；如原权利人认为某文件不宜再分发，请通过仓库 Issue 联系移除。

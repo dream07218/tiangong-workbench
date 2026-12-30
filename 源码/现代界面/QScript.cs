@@ -35,11 +35,34 @@ namespace QmModern {
 
     public static readonly Encoding Gbk = Encoding.GetEncoding(936);
 
+    /// <summary>读取脚本文本：兼容仓库中的 UTF-8 与运行时使用的 GBK（自动识别，ASCII 同样适用）。</summary>
+    public static string ReadAllTextAuto(string path) {
+      byte[] bytes = File.ReadAllBytes(path);
+      if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+        return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+      if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+      try {
+        // 严格 UTF-8 解码：合法的 UTF-8 中文脚本正常识别；GBK 字节序列通常会在此抛出异常
+        return new UTF8Encoding(false, true).GetString(bytes);
+      } catch (DecoderFallbackException) {
+        return Gbk.GetString(bytes);
+      }
+    }
+
+    public static string[] ReadAllLinesAuto(string path) {
+      string text = ReadAllTextAuto(path);
+      if (text.Length == 0) return new string[0];
+      List<string> list = new List<string>(text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'));
+      if (list.Count > 0 && list[list.Count - 1].Length == 0) list.RemoveAt(list.Count - 1);
+      return list.ToArray();
+    }
+
     #region 读写
     public static QScriptDoc Load(string path) {
       QScriptDoc d = new QScriptDoc();
       d.FilePath = path;
-      string[] lines = File.ReadAllLines(path, Gbk);
+      string[] lines = ReadAllLinesAuto(path);
       int cut = -1;
       for (int i = 0; i < lines.Length; i++) {
         if (lines[i].Trim().Equals("[Script]", StringComparison.OrdinalIgnoreCase)) { cut = i; break; }

@@ -32,8 +32,16 @@ namespace QmModern {
         Environment.Exit(code);
         return;
       }
-      bool created;
-      Mutex mtx = new Mutex(true, "TianGongWorkbench_SingleInstance", out created);
+      bool elevatedArg = Array.IndexOf(args, "--elevated") >= 0;
+      bool created = false;
+      Mutex mtx = null;
+      int attempts = elevatedArg ? 40 : 1;
+      for (int i = 0; i < attempts; i++) {
+        mtx = new Mutex(true, "TianGongWorkbench_SingleInstance", out created);
+        if (created) break;
+        mtx.Dispose();
+        Thread.Sleep(250); // 提权重启时等待旧实例退出并释放单实例锁
+      }
       if (!created) return;
       AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e) { Log("Unhandled: " + e.ExceptionObject); };
       Application app = new Application();

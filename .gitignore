@@ -2,3 +2,12 @@
 *.user
 .vs/
 备份/
+
+# 构建产物
+dist/
+dist-again/
+dist-app/
+installer/payload.zip
+installer/uninstaller.exe
+installer/*.nupkg
+*.log

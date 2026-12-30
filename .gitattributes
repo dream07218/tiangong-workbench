@@ -1,0 +1,28 @@
+# 统一换行与编码规则，保证不同平台检出一致
+* text=auto
+
+# Q 脚本：仓库内以 UTF-8 保存便于在线阅读与 diff，Windows 检出时自动转为运行时需要的 GBK + CRLF
+*.Q text eol=crlf working-tree-encoding=GBK
+*.bak text eol=crlf working-tree-encoding=GBK
+
+# 源码、文档与配置统一 LF（可复现构建要求源码字节一致）
+*.cs text eol=lf
+*.manifest text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+VERSION text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Windows 脚本统一 CRLF（PowerShell 脚本带 UTF-8 BOM）
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制资源
+*.ico binary
+*.png binary
+*.exe binary
+*.zip binary
