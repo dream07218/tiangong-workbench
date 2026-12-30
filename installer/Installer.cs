@@ -31,6 +31,44 @@ using Microsoft.Win32;
 
 namespace TianGongSetup
 {
+  // 非交互会话（如 CI runner）里 WScript.Shell 创建快捷方式可能失败，用原生 ShellLink COM 兜底。
+  [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+  class ShellLink { }
+
+  [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+  interface IShellLinkW
+  {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+    void GetIDList(out IntPtr ppidl);
+    void SetIDList(IntPtr pidl);
+    void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+    void GetHotkey(out short pwHotkey);
+    void SetHotkey(short wHotkey);
+    void GetShowCmd(out int piShowCmd);
+    void SetShowCmd(int iShowCmd);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+    void Resolve(IntPtr hwnd, uint fFlags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+  }
+
+  [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("0000010b-0000-0000-C000-000000000046")]
+  interface IPersistFile
+  {
+    void GetClassID(out Guid pClassID);
+    [PreserveSig] int IsDirty();
+    void Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    void Save([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, [MarshalAs(UnmanagedType.Bool)] bool fRemember);
+    void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
+    void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] out string ppszFileName);
+  }
+
   static class Program
   {
     public const string AppName = "天工工作台";
@@ -414,53 +452,110 @@ namespace TianGongSetup
 #endif
 
     // ---------- Shortcut helpers ----------
+    static string GetShortcutTargetViaShellLink(string lnkPath)
+    {
+      IShellLinkW link = null;
+      try
+      {
+        link = (IShellLinkW)new ShellLink();
+        ((IPersistFile)link).Load(lnkPath, 0);
+        StringBuilder sb = new StringBuilder(1024);
+        link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0);
+        return sb.ToString();
+      }
+      catch { return ""; }
+      finally
+      {
+        if (link != null) { try { Marshal.FinalReleaseComObject(link); } catch { } }
+      }
+    }
+
     static string GetShortcutTarget(string lnkPath)
     {
+      string viaWsh = "";
       try
       {
         Type t = Type.GetTypeFromProgID("WScript.Shell");
-        if (t == null) return "";
-        object shell = Activator.CreateInstance(t);
-        try
+        if (t != null)
         {
-          object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-          if (sc == null) return "";
+          object shell = Activator.CreateInstance(t);
           try
           {
-            object v = sc.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, sc, null);
-            return v as string ?? "";
+            object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+            if (sc != null)
+            {
+              try
+              {
+                object v = sc.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, sc, null);
+                viaWsh = v as string ?? "";
+              }
+              finally { Marshal.FinalReleaseComObject(sc); }
+            }
           }
-          finally { Marshal.FinalReleaseComObject(sc); }
+          finally { Marshal.FinalReleaseComObject(shell); }
         }
-        finally { Marshal.FinalReleaseComObject(shell); }
       }
-      catch { return ""; }
+      catch { viaWsh = ""; }
+      if (!string.IsNullOrEmpty(viaWsh)) return viaWsh;
+      return GetShortcutTargetViaShellLink(lnkPath);
+    }
+
+    static void CreateShortcutViaShellLink(string lnkPath, string target, string workDir, string iconPath, string desc)
+    {
+      IShellLinkW link = null;
+      try
+      {
+        link = (IShellLinkW)new ShellLink();
+        link.SetPath(target);
+        link.SetWorkingDirectory(workDir);
+        link.SetIconLocation(iconPath, 0);
+        link.SetDescription(desc);
+        ((IPersistFile)link).Save(lnkPath, true);
+      }
+      finally
+      {
+        if (link != null) { try { Marshal.FinalReleaseComObject(link); } catch { } }
+      }
     }
 
     static void CreateShortcut(string lnkPath, string target, string workDir, string iconPath, string desc)
     {
       string dir = Path.GetDirectoryName(lnkPath);
       if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-      Type t = Type.GetTypeFromProgID("WScript.Shell");
-      if (t == null) throw new InvalidOperationException("系统缺少 WScript.Shell，无法创建快捷方式。");
-      object shell = Activator.CreateInstance(t);
-      if (shell == null) throw new InvalidOperationException("无法创建快捷方式组件。");
+      Exception wshError = null;
       try
       {
-        object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
-        if (sc == null) throw new InvalidOperationException("无法创建快捷方式：" + lnkPath);
+        Type t = Type.GetTypeFromProgID("WScript.Shell");
+        if (t == null) throw new InvalidOperationException("系统缺少 WScript.Shell。");
+        object shell = Activator.CreateInstance(t);
+        if (shell == null) throw new InvalidOperationException("无法创建快捷方式组件。");
         try
         {
-          Type st = sc.GetType();
-          st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
-          st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
-          st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { iconPath + ",0" });
-          st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { desc });
-          st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+          object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+          if (sc == null) throw new InvalidOperationException("无法创建快捷方式：" + lnkPath);
+          try
+          {
+            Type st = sc.GetType();
+            st.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
+            st.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+            st.InvokeMember("IconLocation", BindingFlags.SetProperty, null, sc, new object[] { iconPath + ",0" });
+            st.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { desc });
+            st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+          }
+          finally { Marshal.FinalReleaseComObject(sc); }
         }
-        finally { Marshal.FinalReleaseComObject(sc); }
+        finally { Marshal.FinalReleaseComObject(shell); }
+        return;
       }
-      finally { Marshal.FinalReleaseComObject(shell); }
+      catch (Exception ex) { wshError = ex; }
+      try
+      {
+        CreateShortcutViaShellLink(lnkPath, target, workDir, iconPath, desc);
+      }
+      catch (Exception ex2)
+      {
+        throw new InvalidOperationException("WScript.Shell: " + wshError.Message + "; IShellLink: " + ex2.Message, ex2);
+      }
     }
 
     static void InstallShortcut(string lnkPath, string targetExe, string workDir, string previousDir)
