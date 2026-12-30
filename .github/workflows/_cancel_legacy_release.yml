@@ -1,0 +1,16 @@
+name: _cancel_legacy_release
+
+on: push
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel legacy v4.0.0 release run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh run cancel 52779064567 --repo dream07218/tiangong-workbench || true
