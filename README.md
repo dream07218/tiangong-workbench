@@ -60,7 +60,7 @@
 
 - 仅编译主程序：在 `源码\现代界面\` 下运行 `build.cmd`，会在仓库根目录生成 `天工工作台.exe`。
 - 完整构建安装包：在仓库根目录执行 `pwsh installer\build-installer.ps1 -Version 4.0.0`，依次编译主程序与精简卸载器、把脚本转为 GBK 运行时编码并打入 `payload.zip`，最终在 `dist\` 生成 `TianGong-Workbench-v4.0.0-Setup.exe` 并打印 SHA256。
-- 推送 `installer/`、主程序清单/版本信息或 `使用说明.md` 的改动，或手动触发 `Release Installer` 工作流，都会在 GitHub Actions 中重新构建并把安装包、`SHA256SUMS.txt` 与更新说明发布到 `v4.0.0` Release。
+- 推送 `installer/`、主程序清单/版本信息、`使用说明.md` 或 `README.md` 的改动，或手动触发 `Release Installer` 工作流，都会在 GitHub Actions 中重新构建并把安装包、`SHA256SUMS.txt` 与更新说明发布到 `v4.0.0` Release。
 
 > 脚本库说明：程序运行时按旧版 Q 格式（GBK + CRLF）读写 `.Q` 文件；仓库中的脚本转为 UTF-8 便于在线阅读。克隆后若需直接运行仓库内脚本，先在仓库根目录执行 `tools\convert-scripts-to-gbk.ps1` 转回 GBK（安装器构建脚本会自动处理载荷中的脚本编码）。
 
@@ -69,3 +69,7 @@
 - 主题：夜穹鎏金（深空墨蓝 / 香槟金），支持浅色主题与自定义色号。
 - 图标：[Lucide](https://lucide.dev/) 开源矢量图标（ISC License）。
 - 字体：Noto Serif SC / 微软雅黑 UI / Cascadia Mono。
+
+---
+
+最新发布与校验值以 [Releases](https://github.com/dream07218/tiangong-workbench/releases) 页面为准。
