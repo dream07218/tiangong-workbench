@@ -25,25 +25,74 @@ namespace QmModern {
     // 保留空表仅作兼容（ScriptItem.Builtin 恒为 false）。
     public static readonly Dictionary<string, string> BuiltinMap = new Dictionary<string, string>();
 
-    /// <summary>递归枚举脚本库内的 .Q 文件（跳过 _回收站），与安装器/播种逻辑保持一致。</summary>
+    /// <summary>递归枚举脚本库内的 .Q 文件（跳过 _回收站、重解析点与循环目录），与安装器/播种逻辑保持一致。</summary>
     public static List<string> ScriptFiles(string dir) {
       List<string> files = new List<string>();
       if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return files;
-      CollectScripts(dir, files, 0);
+      HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      CollectScripts(dir, files, 0, visited);
       files.Sort(StringComparer.OrdinalIgnoreCase);
       return files;
     }
 
-    static void CollectScripts(string dir, List<string> files, int depth) {
-      if (depth > 32) return;
-      try { foreach (string f in Directory.GetFiles(dir, "*.Q")) files.Add(f); } catch { }
-      try {
-        foreach (string sub in Directory.GetDirectories(dir)) {
+    static void CollectScripts(string dir, List<string> files, int depth, HashSet<string> visited) {
+      CollectScriptsCore(
+        dir, files, depth, visited,
+        delegate (string d) { return Directory.GetFiles(d, "*.Q"); },
+        delegate (string d) { return Directory.GetDirectories(d); },
+        delegate (string d) { return File.GetAttributes(d); });
+    }
+
+    /// <summary>可注入文件系统抽象的递归核心：跳过重解析点（junction/符号链接）并用规范路径 visited 防环，深度只作兜底。</summary>
+    internal static void CollectScriptsCore(string dir, List<string> files, int depth, HashSet<string> visited,
+      Func<string, string[]> getFiles, Func<string, string[]> getDirs, Func<string, FileAttributes> getAttr) {
+      if (depth > 32 || string.IsNullOrEmpty(dir)) return;
+      string full;
+      try { full = Path.GetFullPath(dir); } catch { return; }
+      if (!visited.Add(full)) return;
+      try { foreach (string f in getFiles(dir)) files.Add(f); } catch { }
+      string[] subs = null;
+      try { subs = getDirs(dir); } catch { }
+      if (subs == null) return;
+      foreach (string sub in subs) {
+        try {
           string n = Path.GetFileName(sub);
           if (n.Equals("_回收站", StringComparison.OrdinalIgnoreCase)) continue;
-          CollectScripts(sub, files, depth + 1);
-        }
-      } catch { }
+          // 跳过 junction / 符号链接，避免递归跟随到父目录或自身形成环
+          if ((getAttr(sub) & FileAttributes.ReparsePoint) != 0) continue;
+        } catch { continue; }
+        CollectScriptsCore(sub, files, depth + 1, visited, getFiles, getDirs, getAttr);
+      }
+    }
+
+    // 元数据缓存：Library 每次保存/刷新与热键重注册复用未改动脚本的解析结果，避免 UI 线程反复全量读取。
+    class CachedDoc {
+      public long WriteTicks, Length;
+      public QScriptDoc Doc;
+    }
+    static readonly object CacheLock = new object();
+    static readonly Dictionary<string, CachedDoc> DocCache = new Dictionary<string, CachedDoc>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>清空脚本解析缓存（应用内保存/删除脚本后调用；外部修改也会因时间戳/长度变化自动失效）。</summary>
+    public static void InvalidateCache() {
+      lock (CacheLock) DocCache.Clear();
+    }
+
+    /// <summary>只读缓存加载：仅用于扫描/热键/冲突检查等只读场景；调用方不得修改返回的 QScriptDoc。</summary>
+    public static QScriptDoc LoadCached(string path) {
+      string full = Path.GetFullPath(path);
+      FileInfo fi = new FileInfo(full);
+      if (!fi.Exists) throw new FileNotFoundException("脚本不存在", full);
+      long ticks = fi.LastWriteTimeUtc.Ticks, len = fi.Length;
+      lock (CacheLock) {
+        CachedDoc c;
+        if (DocCache.TryGetValue(full, out c) && c.WriteTicks == ticks && c.Length == len) return c.Doc;
+      }
+      QScriptDoc doc = QScriptDoc.Load(full);
+      lock (CacheLock) {
+        DocCache[full] = new CachedDoc { WriteTicks = ticks, Length = len, Doc = doc };
+      }
+      return doc;
     }
 
     /// <summary>脚本显示名：顶层为去扩展名文件名；子目录脚本为「子目录\文件名」，保证名称唯一并与编辑器标题一致。</summary>
@@ -69,7 +118,7 @@ namespace QmModern {
         it.FilePath = f; it.Name = name;
         string desc = "", begin = "", stop = "";
         try {
-          QScriptDoc doc = QScriptDoc.Load(f);
+          QScriptDoc doc = LoadCached(f);
           desc = doc.Description; begin = QScriptDoc.VkToName(doc.BeginHotkey); stop = QScriptDoc.VkToName(doc.StopHotkey);
           it.Enabled = doc.Enabled; it.BeginHotkey = doc.BeginHotkey; it.StopHotkey = doc.StopHotkey; it.VarCount = doc.Vars.Count;
         } catch { }

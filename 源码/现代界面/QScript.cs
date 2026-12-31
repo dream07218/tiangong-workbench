@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -16,6 +17,9 @@ namespace QmModern {
     public int SelectedValue = 0;
     public string Desc = "";
     public int CodeLineIndex = -1;        // 位于 CodeLines 的下标
+    public string SourceLine = null;      // 该变量定义所在行的原文，用于重名/代码改动后定位
+    public int SourceOrdinal = 0;         // 同名变量的出现序号（从 0 开始）
+    public bool NumInvalid = false;       // int 默认值不是合法数字
     public string DescOrName { get { return Desc.Length > 0 ? Desc : Name; } }
   }
 
@@ -240,12 +244,18 @@ namespace QmModern {
 
     public void ReparseVars() {
       Vars.Clear();
+      Dictionary<string, int> seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
       for (int i = 0; i < CodeLines.Count; i++) {
         Match m = RxVar.Match(CodeLines[i]);
         if (!m.Success) continue;
         QUserVar v = ParseVar(m.Groups[1].Value, m.Groups[2].Value);
         if (v == null) continue;
         v.CodeLineIndex = i;
+        v.SourceLine = CodeLines[i];
+        int ord;
+        seen.TryGetValue(v.Name, out ord);
+        v.SourceOrdinal = ord;
+        seen[v.Name] = ord + 1;
         Vars.Add(v);
       }
     }
@@ -256,6 +266,69 @@ namespace QmModern {
         if (m.Success && m.Groups[1].Value.Equals(name, StringComparison.OrdinalIgnoreCase)) return i;
       }
       return -1;
+    }
+
+    /// <summary>定位指定 UserVar 的真实代码行：优先按对象记录的行号与原文核对；重名时按原文/同名序号区分，不会总改第一行。</summary>
+    public int FindVarLine(QUserVar v) {
+      if (v == null) return -1;
+      if (v.CodeLineIndex >= 0 && v.CodeLineIndex < CodeLines.Count) {
+        Match m = RxVar.Match(CodeLines[v.CodeLineIndex]);
+        if (m.Success && m.Groups[1].Value.Equals(v.Name, StringComparison.OrdinalIgnoreCase)
+          && (v.SourceLine == null || string.Equals(CodeLines[v.CodeLineIndex], v.SourceLine, StringComparison.Ordinal))) return v.CodeLineIndex;
+      }
+      int sameOrdinal = 0, lastSame = -1;
+      if (v.SourceLine != null) {
+        int exactOrdinal = 0;
+        for (int i = 0; i < CodeLines.Count; i++) {
+          Match m = RxVar.Match(CodeLines[i]);
+          if (!m.Success || !m.Groups[1].Value.Equals(v.Name, StringComparison.OrdinalIgnoreCase)) continue;
+          if (string.Equals(CodeLines[i], v.SourceLine, StringComparison.Ordinal)) {
+            if (exactOrdinal == v.SourceOrdinal) return i;
+            exactOrdinal++;
+          }
+        }
+      }
+      for (int i = 0; i < CodeLines.Count; i++) {
+        Match m = RxVar.Match(CodeLines[i]);
+        if (!m.Success || !m.Groups[1].Value.Equals(v.Name, StringComparison.OrdinalIgnoreCase)) continue;
+        lastSame = i;
+        if (sameOrdinal == v.SourceOrdinal) return i;
+        sameOrdinal++;
+      }
+      return lastSame;
+    }
+
+    /// <summary>查找第一个默认值不是合法数字的 int 型 UserVar（用于保存/运行前拦截）。</summary>
+    public QUserVar FirstInvalidNumericVar() {
+      for (int i = 0; i < Vars.Count; i++) {
+        QUserVar v = Vars[i];
+        if (v.Kind == "int" && (v.NumInvalid || !IsValidNumberText(v.NumText))) return v;
+      }
+      return null;
+    }
+
+    /// <summary>与解释器一致的 Invariant 浮点语法：拒绝空格分隔、字母、NaN/Infinity。</summary>
+    public static bool IsValidNumberText(string s) {
+      if (string.IsNullOrEmpty(s)) return false;
+      int i = 0, n = s.Length;
+      if (s[i] == '+' || s[i] == '-') i++;
+      int digits = 0;
+      while (i < n && char.IsDigit(s[i])) { i++; digits++; }
+      if (i < n && s[i] == '.') {
+        i++;
+        while (i < n && char.IsDigit(s[i])) { i++; digits++; }
+      }
+      if (digits == 0) return false;
+      if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        int expDigits = 0;
+        while (i < n && char.IsDigit(s[i])) { i++; expDigits++; }
+        if (expDigits == 0) return false;
+      }
+      if (i != n) return false;
+      double d;
+      return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d);
     }
 
     static QUserVar ParseVar(string name, string rest) {
@@ -300,6 +373,7 @@ namespace QmModern {
       int sp2 = IndexOfSpace(s);
       string numPart = sp2 < 0 ? s : s.Substring(0, sp2);
       v.NumText = numPart;
+      v.NumInvalid = !IsValidNumberText(numPart);
       v.Desc = sp2 < 0 ? "" : Unquote(s.Substring(sp2).Trim());
       return v;
     }
@@ -389,9 +463,10 @@ namespace QmModern {
 
     public static string Quote(string s) { return "\"" + (s ?? "").Replace("\"", "\"\"") + "\""; }
 
-    /// <summary>把某条 UserVar 的当前值写回代码行。</summary>
+    /// <summary>把某条 UserVar 的当前值写回代码行（按对象身份定位，重名变量互不影响）。</summary>
     public void WriteVarLine(QUserVar v) {
-      if (v.CodeLineIndex < 0 || v.CodeLineIndex >= CodeLines.Count) return;
+      int idx = FindVarLine(v);
+      if (idx < 0) return;
       string line;
       if (v.Kind == "droplist") {
         StringBuilder sb = new StringBuilder();
@@ -407,7 +482,9 @@ namespace QmModern {
       } else {
         line = "UserVar " + v.Name + "=" + v.NumText + " " + Quote(v.Desc);
       }
-      CodeLines[v.CodeLineIndex] = line;
+      CodeLines[idx] = line;
+      v.CodeLineIndex = idx;
+      v.SourceLine = line;
     }
     #endregion
 

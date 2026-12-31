@@ -111,7 +111,9 @@ namespace QmModern {
     public static Border Tile(string glyph, Color accent, double size, double glyphSize) {
       Border b = new Border();
       StyleTile(b, glyph, accent, size, glyphSize);
-      if (TileVisuals.Count < 512) TileVisuals.Add(new TileVisual { Target = new WeakReference(b), Glyph = glyph, Accent = accent, Size = size, GlyphSize = glyphSize });
+      // 登记前先清理已被 GC 回收的旧图标牌引用；不再用固定 512 上限把新控件拒之门外
+      PruneDeadVisuals();
+      TileVisuals.Add(new TileVisual { Target = new WeakReference(b), Glyph = glyph, Accent = accent, Size = size, GlyphSize = glyphSize });
       return b;
     }
 
@@ -140,7 +142,8 @@ namespace QmModern {
     public static FrameworkElement Logo(double size) {
       Border b = new Border();
       StyleLogo(b, size);
-      if (LogoVisuals.Count < 128) LogoVisuals.Add(new LogoVisual { Target = new WeakReference(b), Size = size });
+      PruneDeadVisuals();
+      LogoVisuals.Add(new LogoVisual { Target = new WeakReference(b), Size = size });
       return b;
     }
 
@@ -162,8 +165,23 @@ namespace QmModern {
     static readonly List<TileVisual> TileVisuals = new List<TileVisual>();
     static readonly List<LogoVisual> LogoVisuals = new List<LogoVisual>();
 
+    static void PruneDeadVisuals() {
+      for (int i = TileVisuals.Count - 1; i >= 0; i--) {
+        Border b = TileVisuals[i].Target != null ? TileVisuals[i].Target.Target as Border : null;
+        if (b == null) TileVisuals.RemoveAt(i);
+      }
+      for (int i = LogoVisuals.Count - 1; i >= 0; i--) {
+        Border b = LogoVisuals[i].Target != null ? LogoVisuals[i].Target.Target as Border : null;
+        if (b == null) LogoVisuals.RemoveAt(i);
+      }
+    }
+
+    internal static int TileVisualCountForTest { get { PruneDeadVisuals(); return TileVisuals.Count; } }
+    internal static int LogoVisualCountForTest { get { PruneDeadVisuals(); return LogoVisuals.Count; } }
+
     /// <summary>主题/高对比度切换后重新绘制已创建的图标牌与徽记（不重建控件树，不丢失编辑状态）。</summary>
     public static void RefreshDynamicVisuals() {
+      PruneDeadVisuals();
       for (int i = TileVisuals.Count - 1; i >= 0; i--) {
         TileVisual tv = TileVisuals[i];
         Border b = tv.Target != null ? tv.Target.Target as Border : null;

@@ -552,12 +552,14 @@ namespace QmModern {
       ShowPage("library", false);
     }
     public void OnScriptSaved(string path, string name) {
+      ScriptLib.InvalidateCache();
       RefreshEngineCard();
       RegisterScriptHotkeys();
       // 标题/副标题同步（保存后 UserVar 数量可能变化）
       if (_page == "editor") { _title.Text = _editor.Title; _sub.Text = _editor.Subtitle; }
     }
     public void OnScriptDeleted() {
+      ScriptLib.InvalidateCache();
       RefreshEngineCard();
       RegisterScriptHotkeys();
       _page = "";
@@ -600,8 +602,12 @@ namespace QmModern {
       _tools.SetSelected(id);
     }
     public void StopAllTools() { Engine.StopAll(); }
+    /// <summary>F8 在 Q 脚本运行期间只用于停止脚本，绝不切换启动上次选中的原生工具。</summary>
+    internal static bool F8ShouldOnlyStopScript(string activeId) { return activeId == "qscript"; }
+
     public void ToggleSelected() {
       string id = SelectedTool;
+      if (F8ShouldOnlyStopScript(Engine.ActiveId)) { Engine.StopAll(); return; }
       if (id == null || id == "lock") return;
       if (Engine.ActiveId == id) Engine.StopAll();
       else StartTool(id);
@@ -672,6 +678,8 @@ namespace QmModern {
       try {
         if (!File.Exists(path)) { RefreshEngineCard(); return; }
         QScriptDoc doc = QScriptDoc.Load(path);
+        QUserVar badNum = doc.FirstInvalidNumericVar();
+        if (badNum != null) throw new InvalidOperationException("参数「" + badNum.DescOrName + "」的默认值「" + badNum.NumText + "」不是有效数字，请先在脚本编辑器中修正。");
         string name = ScriptLib.DisplayName(ScriptDir, path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
@@ -821,7 +829,7 @@ namespace QmModern {
           foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
             if (selfKey.Length > 0 && string.Equals(HotkeyStatusKey(f), selfKey, StringComparison.OrdinalIgnoreCase)) continue;
             QScriptDoc other;
-            try { other = QScriptDoc.Load(f); } catch { continue; }
+            try { other = ScriptLib.LoadCached(f); } catch { continue; }
             if (other.Enabled && other.BeginHotkey == vk) return "F" + (vk - 111) + " 已被脚本「" + ScriptLib.DisplayName(ScriptDir, f) + "」使用";
           }
         }
@@ -844,7 +852,7 @@ namespace QmModern {
         if (!Directory.Exists(ScriptDir)) return;
         foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
           QScriptDoc doc;
-          try { doc = QScriptDoc.Load(f); } catch { continue; }
+          try { doc = ScriptLib.LoadCached(f); } catch { continue; }
           if (!doc.Enabled) continue;
           string sname = ScriptLib.DisplayName(ScriptDir, f);
           string key = HotkeyStatusKey(f);
@@ -925,7 +933,7 @@ namespace QmModern {
             foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
               if (!string.IsNullOrEmpty(path) && string.Equals(Path.GetFullPath(f), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) continue;
               QScriptDoc other;
-              try { other = QScriptDoc.Load(f); } catch { continue; }
+              try { other = ScriptLib.LoadCached(f); } catch { continue; }
               if (other.Enabled && other.BeginHotkey == doc.BeginHotkey) {
                 message = "启动热键 F" + (doc.BeginHotkey - 111) + " 已被脚本「" + ScriptLib.DisplayName(ScriptDir, f) + "」使用，请换一个功能键。";
                 return false;

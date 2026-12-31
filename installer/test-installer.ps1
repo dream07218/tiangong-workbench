@@ -72,12 +72,16 @@ function Invoke-ExeCapture([string]$exe, [string[]]$arguments) {
   $psi.Arguments = $quoted -join ' '
   $psi.UseShellExecute = $false
   $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
   $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.CreateNoWindow = $true
   $p = [Diagnostics.Process]::Start($psi)
+  $errTask = $p.StandardError.ReadToEndAsync()
   $out = $p.StandardOutput.ReadToEnd()
   $p.WaitForExit()
-  return @{ Code = $p.ExitCode; Out = $out.Trim() }
+  $err = $errTask.Result
+  return @{ Code = $p.ExitCode; Out = (($out + "`n" + $err).Trim()) }
 }
 
 function Invoke-SelfTest([string]$appExe, [string]$scriptDir, [string]$reportPath) {
@@ -155,6 +159,27 @@ try {
   $quoteExp = '"C:\a b\\" plain "x\"y" ""'
   Check '命令行引号转义：结尾反斜杠翻倍/空参数/引号参数' ($code -eq 0 -and $quoteGot -eq $quoteExp) "got=$quoteGot"
 
+  # 磁盘空间预检：估算内嵌 payload 体积；目标盘空间不足在解包前即拦截并给出明确提示
+  $code = Invoke-Exe $Setup @('--test-disk-preflight')
+  Check '磁盘空间预检：成功估算安装载荷体积并校验临时盘可用空间' ($code -eq 0) "exit=$code"
+  $pre = Invoke-ExeCapture $Setup @('--test-disk-preflight', $work)
+  Check '磁盘空间预检：目标盘空间不足在解包前拦截且错误文案明确' ($pre.Code -eq 0 -and $pre.Out.Contains('空间不足')) "exit=$($pre.Code) out=$($pre.Out)"
+
+  # 单实例锁：同一会话内第二个安装/卸载进程必须被拒绝
+  $lockMarker = Join-Path $work 'single-instance.lock'
+  $holder = Start-Process -FilePath $Setup -ArgumentList ('--test-single-lock 4000 "' + $lockMarker + '"') -PassThru -WindowStyle Hidden
+  $lockReady = $false
+  for ($i = 0; $i -lt 50; $i++) {
+    if (Test-Path -LiteralPath $lockMarker) { $lockReady = $true; break }
+    if ($holder.HasExited) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  $secondCode = if ($lockReady) { Invoke-Exe $Setup @('--test-single-lock', '100') } else { -1 }
+  $holder.WaitForExit(10000) | Out-Null
+  $holderOk = $holder.HasExited -and ($holder.ExitCode -eq 0)
+  try { if (-not $holder.HasExited) { $holder.Kill() } } catch { }
+  Check '单实例锁：持有锁期间第二个安装/卸载进程被拒绝，释放后可再次获取' ($lockReady -and $holderOk -and ($secondCode -eq 1)) "ready=$lockReady holder=$($holder.ExitCode) second=$secondCode"
+
   # 服务目录 ACL 规则（无需管理员即可验证：在临时目录上应用与全用户安装相同的 ACL）
   $aclDir = Join-Path $work 'acl service'
   $code = Invoke-Exe $Setup @('--test-service-acl', $aclDir)
@@ -205,12 +230,19 @@ try {
   $logPath = Join-Path $sandbox 'logs\setup.log'
   Check '安装日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
   $st = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest1.txt')
-  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 67) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
+  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 77) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
   Check '自测报告版本号与程序版本一致' ($st.Header -like "*v$ver*") $st.Header
   $appLog = Join-Path $env:LOCALAPPDATA 'TianGong\logs\app.log'
   Check '主程序日志写入 %LOCALAPPDATA%\\TianGong\\logs' (Test-Path -LiteralPath $appLog)
 
-  # ---------- 1b. 故障注入：注册表写入后强制失败，验证文件/清单/快捷方式/注册表完整回滚 ----------
+  # ---------- 1b. 故障注入：磁盘空间不足在解包/落盘前拦截；注册表写入后强制失败验证完整回滚 ----------
+  $lowDiskApp = Join-Path $work '低磁盘空间 应用'
+  $env:TIANGONG_TEST_FAULT = 'low-disk'
+  try { $code = Invoke-Exe $Setup @('--silent-install', $lowDiskApp, '--no-desktop') }
+  finally { Remove-Item Env:TIANGONG_TEST_FAULT -ErrorAction SilentlyContinue }
+  Check '注入磁盘空间不足：安装返回非 0 且不创建目标目录' ($code -ne 0 -and -not (Test-Path -LiteralPath $lowDiskApp)) "exit=$code"
+  Check '磁盘空间不足拦截不影响已有安装与恢复日志' ((Test-Path -LiteralPath $appExe1) -and (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')) -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
+
   $faultApp = Join-Path $work '故障回滚 100% & 应用'
   $env:TIANGONG_TEST_FAULT = 'after-registry'
   try { $code = Invoke-Exe $Setup @('--silent-install', $faultApp, '--no-desktop') }
@@ -244,7 +276,7 @@ try {
   Check '修复安装恢复官方脚本内容' (-not $afterRepair.Contains('e2e-user-edit-marker')) $official.Name
   Check '修复安装保留用户新增脚本' (Test-Path -LiteralPath $custom)
   $st2 = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest2.txt')
-  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 57) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
+  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 77) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
   # 参数顺序无关：选项写在 --silent-install 之前、目录之后混排都应被识别
   $code = Invoke-Exe $Setup @('--no-desktop', '--hc', '--silent-install', $app1, '--repair')
   Check '静默安装参数顺序无关（--no-desktop/--hc 在 --silent-install 之前）' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $app1 '天工工作台.exe'))) "exit=$code"
@@ -360,5 +392,8 @@ finally {
 }
 
 Write-Host ("E2E 结果: PASS {0} / FAIL {1}" -f $script:passCount, $script:failCount)
+# 文档基线固定按非管理员环境的 55 项口径计；管理员环境额外执行 6 项全用户正向检查，但不计入文档基线，避免 CI 与文档计数漂移。
+$docBaseline = if ($isAdmin) { $script:passCount - 6 } else { $script:passCount }
+Write-Host ("E2E 文档基线: PASS {0} / FAIL {1}" -f $docBaseline, $script:failCount)
 if ($script:failCount -gt 0) { exit 1 }
 exit 0

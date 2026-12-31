@@ -518,6 +518,7 @@ namespace QmModern {
 
     public bool Save() {
       if (_doc == null) return false;
+      if (!ValidateVarInputs()) return false;
       ApplyFromUi();
       string hotkeyErr;
       if (_win != null && !_win.ValidateScriptHotkeys(_path, _doc, out hotkeyErr)) {
@@ -529,15 +530,15 @@ namespace QmModern {
         _doc.ApplyPropsToHeader();
         _doc.Save();
         _dirty = false; UpdateDirtyUi();
-        // 重建参数面板前记录左栏滚动位置与正在编辑的参数框光标/选区，重建后恢复，避免保存时跳动或丢焦点
+        // 重建参数面板前记录左栏滚动位置与正在编辑的参数框光标/选区，重建后按变量身份恢复，避免重名参数串焦点
         double leftOffset = _leftScroll == null ? 0 : _leftScroll.VerticalOffset;
-        string focusVar = null; int fSelStart = 0, fSelLen = 0; bool focusWasText = false;
+        QUserVar focusVar = null; int fSelStart = 0, fSelLen = 0; bool focusWasText = false;
         FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
         if (fe != null && _varsPanel != null && IsDescendantOf(fe, _varsPanel)) {
           DependencyObject tagged = fe;
           while (tagged != null && !ReferenceEquals(tagged, _varsPanel)) {
             FrameworkElement tfe = tagged as FrameworkElement;
-            if (tfe != null && tfe.Tag is string) { focusVar = (string)tfe.Tag; break; }
+            if (tfe != null && tfe.Tag is QUserVar) { focusVar = (QUserVar)tfe.Tag; break; }
             tagged = VisualTreeHelper.GetParent(tagged) ?? LogicalTreeHelper.GetParent(tagged);
           }
           TextBox ftb = fe as TextBox;
@@ -546,8 +547,19 @@ namespace QmModern {
         _doc.ReparseVars();
         BuildVars();
         if (_leftScroll != null) _leftScroll.ScrollToVerticalOffset(leftOffset);
-        if (focusVar != null) {
-          FrameworkElement target = FindVarControl(focusVar);
+        if (focusVar != null && _doc.Vars.Count > 0) {
+          QUserVar newVar = null;
+          for (int i = 0; i < _doc.Vars.Count; i++) {
+            QUserVar x = _doc.Vars[i];
+            if (x.CodeLineIndex == focusVar.CodeLineIndex && string.Equals(x.Name, focusVar.Name, StringComparison.OrdinalIgnoreCase)) { newVar = x; break; }
+          }
+          if (newVar == null) {
+            for (int i = 0; i < _doc.Vars.Count; i++) {
+              QUserVar x = _doc.Vars[i];
+              if (x.SourceOrdinal == focusVar.SourceOrdinal && string.Equals(x.Name, focusVar.Name, StringComparison.OrdinalIgnoreCase)) { newVar = x; break; }
+            }
+          }
+          FrameworkElement target = FindVarControl(newVar);
           if (target != null) {
             _root.Dispatcher.BeginInvoke(new Action(delegate {
               try {
@@ -571,6 +583,35 @@ namespace QmModern {
       }
     }
 
+    /// <summary>保存/运行前统一校验左侧参数面板：有非法数字时定位到第一个错误框并拒绝继续，不能静默丢弃或保存。</summary>
+    bool ValidateVarInputs() {
+      if (_varsPanel == null) return true;
+      foreach (UIElement child in _varsPanel.Children) {
+        StackPanel block = child as StackPanel;
+        if (block == null) continue;
+        foreach (UIElement c in block.Children) {
+          TextBox tb = c as TextBox;
+          if (tb == null) continue;
+          QUserVar v = tb.Tag as QUserVar;
+          if (v == null || v.Kind != "int") continue;
+          string t = tb.Text.Trim();
+          if (QScriptDoc.IsValidNumberText(t)) {
+            if (tb.Text != t) tb.Text = t;
+            continue;
+          }
+          tb.BorderBrush = Theme.Danger;
+          tb.ToolTip = "请输入有效数字，例如 100、-5、0.5、1e3";
+          v.NumInvalid = true;
+          string msg = "参数「" + v.DescOrName + "」的输入「" + tb.Text + "」不是有效数字。\n请输入例如 100、-5、0.5、1e3，修正后再继续。";
+          SetStatus("参数有误：" + v.DescOrName + " 不是有效数字", Theme.Danger);
+          QDialogs.Message("参数有误：" + msg);
+          try { tb.Focus(); tb.SelectAll(); } catch { }
+          return false;
+        }
+      }
+      return true;
+    }
+
     static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor) {
       while (node != null) {
         if (ReferenceEquals(node, ancestor)) return true;
@@ -581,6 +622,24 @@ namespace QmModern {
 
     FrameworkElement FindVarControl(string varName) {
       return FindVarControlIn(_varsPanel, varName);
+    }
+
+    FrameworkElement FindVarControl(QUserVar v) {
+      return FindVarControlIn(_varsPanel, v);
+    }
+
+    /// <summary>按 QUserVar 对象身份在变量面板中查找控件（重名参数各有独立控件，不会串焦点）。</summary>
+    internal static FrameworkElement FindVarControlIn(StackPanel varsPanel, QUserVar v) {
+      if (varsPanel == null || v == null) return null;
+      foreach (UIElement child in varsPanel.Children) {
+        StackPanel block = child as StackPanel;
+        if (block == null) continue;
+        foreach (UIElement c in block.Children) {
+          FrameworkElement fe = c as FrameworkElement;
+          if (fe != null && ReferenceEquals(fe.Tag, v)) return fe;
+        }
+      }
+      return null;
     }
 
     /// <summary>在变量面板中按 Tag 查找参数控件（TextBox 与 DropList 的 ComboBox 均带 Tag），用于保存后恢复焦点。</summary>
@@ -598,28 +657,7 @@ namespace QmModern {
     }
 
     /// <summary>UserVar 数值输入校验：与解释器一致的 Invariant 浮点语法，拒绝空格分隔、字母、NaN/Infinity。</summary>
-    static bool IsValidNumberText(string s) {
-      if (string.IsNullOrEmpty(s)) return false;
-      int i = 0, n = s.Length;
-      if (s[i] == '+' || s[i] == '-') i++;
-      int digits = 0;
-      while (i < n && char.IsDigit(s[i])) { i++; digits++; }
-      if (i < n && s[i] == '.') {
-        i++;
-        while (i < n && char.IsDigit(s[i])) { i++; digits++; }
-      }
-      if (digits == 0) return false;
-      if (i < n && (s[i] == 'e' || s[i] == 'E')) {
-        i++;
-        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
-        int expDigits = 0;
-        while (i < n && char.IsDigit(s[i])) { i++; expDigits++; }
-        if (expDigits == 0) return false;
-      }
-      if (i != n) return false;
-      double d;
-      return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d);
-    }
+    static bool IsValidNumberText(string s) { return QScriptDoc.IsValidNumberText(s); }
 
     public bool TryLeave() {
       if (!_dirty) return true;
@@ -672,7 +710,24 @@ namespace QmModern {
         _varCountText.Text = "此脚本没有 UserVar 参数。在代码里写一行 UserVar 名称=默认值 \"说明\" 即可出现在这里。";
         return;
       }
-      _varCountText.Text = "共 " + _doc.Vars.Count + " 个参数，修改后会同步写回代码里的 UserVar 行。";
+      // 重名参数提示：仍然允许按行独立编辑（不强行合并），但明确告知运行期取最后一条定义
+      Dictionary<string, int> nameCount = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+      List<string> dupNames = new List<string>();
+      foreach (QUserVar v in _doc.Vars) {
+        int cnt; nameCount.TryGetValue(v.Name, out cnt); nameCount[v.Name] = cnt + 1;
+        if (cnt + 1 == 2) dupNames.Add(v.Name);
+      }
+      string dupText = "";
+      for (int i = 0; i < dupNames.Count; i++) { if (i > 0) dupText += "、"; dupText += dupNames[i]; }
+      if (dupNames.Count > 0) {
+        TextBlock warn = Ui.Text("⚠ 检测到重名参数：" + dupText + "。重名参数按各自定义行独立编辑；运行时以后出现的定义为准，建议改成不同名称。", 11.5, Theme.Warn);
+        warn.TextWrapping = TextWrapping.Wrap;
+        warn.Margin = new Thickness(0, 0, 0, 9);
+        _varsPanel.Children.Add(warn);
+        _varCountText.Text = "共 " + _doc.Vars.Count + " 个参数（含 " + dupNames.Count + " 个重名名称），修改后会同步写回对应 UserVar 行。";
+      } else {
+        _varCountText.Text = "共 " + _doc.Vars.Count + " 个参数，修改后会同步写回代码里的 UserVar 行。";
+      }
       foreach (QUserVar v in _doc.Vars) {
         StackPanel block = new StackPanel();
         block.Margin = new Thickness(0, 0, 0, 11);
@@ -684,36 +739,33 @@ namespace QmModern {
         if (v.Kind == "int") {
           TextBox tb = new TextBox();
           tb.Style = (Style)Application.Current.FindResource("Input");
-          tb.Tag = v.Name;
+          tb.Tag = v;
           AutomationProperties.SetName(tb, "参数：" + v.DescOrName);
           tb.Text = v.NumText;
-          string lastValid = v.NumText;
+          if (!QScriptDoc.IsValidNumberText(v.NumText.Trim())) {
+            tb.BorderBrush = Theme.Danger;
+            tb.ToolTip = "当前默认值不是有效数字，请修正后再保存或运行（例如 100、-5、0.5、1e3）";
+          }
           tb.TextChanged += delegate {
             string t = tb.Text.Trim();
-            if (!IsValidNumberText(t)) {
-              // 非法数字不写入 UserVar 行，标红提示；失焦时恢复为上一个有效值，避免保存时静默改写说明或值
+            if (!QScriptDoc.IsValidNumberText(t)) {
+              // 非法数字不写入 UserVar 行，标红提示；保存/运行前统一校验并定位拒绝，不静默回退或丢弃
               tb.BorderBrush = Theme.Danger;
               tb.ToolTip = "请输入有效数字，例如 100、-5、0.5、1e3";
+              v.NumInvalid = true;
               return;
             }
             tb.ClearValue(Control.BorderBrushProperty);
             tb.ToolTip = null;
-            if (t == v.NumText) { lastValid = t; return; }
-            lastValid = t;
-            ApplyVarEdit(v, delegate { v.NumText = t; });
-          };
-          tb.LostKeyboardFocus += delegate {
-            if (!IsValidNumberText(tb.Text.Trim())) {
-              tb.Text = lastValid;
-              tb.ClearValue(Control.BorderBrushProperty);
-              tb.ToolTip = null;
-            }
+            v.NumInvalid = false;
+            if (t == v.NumText) return;
+            ApplyVarEdit(v, delegate { v.NumText = t; v.NumInvalid = false; });
           };
           block.Children.Add(tb);
         } else if (v.Kind == "string") {
           TextBox tb = new TextBox();
           tb.Style = (Style)Application.Current.FindResource("Input");
-          tb.Tag = v.Name;
+          tb.Tag = v;
           AutomationProperties.SetName(tb, "参数：" + v.DescOrName);
           tb.Text = v.StrValue;
           tb.TextChanged += delegate {
@@ -729,7 +781,7 @@ namespace QmModern {
             int val = v.OptionValues[i];
             ApplyVarEdit(v, delegate { v.SelectedValue = val; });
           });
-          cb.Tag = v.Name;
+          cb.Tag = v;
           AutomationProperties.SetName(cb, "参数：" + v.DescOrName);
           block.Children.Add(cb);
         }
@@ -740,31 +792,65 @@ namespace QmModern {
     void ApplyVarEdit(QUserVar v, Action mutate) {
       if (_loading || _doc == null) return;
       _doc.CodeLines = UiCodeLines();
-      int idx = _doc.FindVarLine(v.Name);
+      int idx = _doc.FindVarLine(v);
       if (idx < 0) return;
       v.CodeLineIndex = idx;
       mutate();
       _doc.WriteVarLine(v);
-      // 改写 UserVar 行不应让右侧代码编辑器光标、选区或滚动位置跳回顶部
+      // 只替换目标行而不是整段重写 _code.Text：保留代码编辑器的撤销历史，也不会把光标/滚动位置冲回顶部
+      ReplaceCodeLine(idx, _doc.CodeLines[idx]);
+      MarkDirty();
+    }
+
+    static int MapPositionAfterLineReplace(int pos, int lineStart, int lineEnd, int newEnd, bool preferAfter) {
+      if (pos < lineStart) return pos;
+      if (pos > lineEnd) return pos + (newEnd - lineEnd);
+      return preferAfter ? newEnd : lineStart;
+    }
+
+    /// <summary>在 _code 中按行号替换单行文本（保持其余文本、换行与滚动位置），并按长度差校正选区/光标。</summary>
+    bool ReplaceCodeLine(int lineIndex, string newLine) {
+      if (_code == null || lineIndex < 0 || newLine == null) return false;
+      string text = _code.Text;
+      int start = 0;
+      for (int i = 0; i < lineIndex; i++) {
+        int nl = text.IndexOf('\n', start);
+        if (nl < 0) return false;
+        start = nl + 1;
+      }
+      int nlEnd = text.IndexOf('\n', start);
+      int lineEnd = nlEnd < 0 ? text.Length : (nlEnd > start && text[nlEnd - 1] == '\r' ? nlEnd - 1 : nlEnd);
+      int oldLen = lineEnd - start;
+      if (oldLen == newLine.Length && string.CompareOrdinal(text, start, newLine, 0, oldLen) == 0) return true;
       int caret = _code.CaretIndex, selStart = _code.SelectionStart, selLen = _code.SelectionLength;
+      int selEnd = selStart + selLen;
       int firstLine = -1;
       try { firstLine = _code.GetFirstVisibleLineIndex(); } catch { }
+      int newEnd = start + newLine.Length;
+      int newCaret = MapPositionAfterLineReplace(caret, start, lineEnd, newEnd, false);
+      int newSelStart = MapPositionAfterLineReplace(selStart, start, lineEnd, newEnd, false);
+      int newSelEnd = MapPositionAfterLineReplace(selEnd, start, lineEnd, newEnd, true);
+      if (newSelEnd < newSelStart) newSelEnd = newSelStart;
       _loading = true;
-      _code.Text = string.Join("\r\n", _doc.CodeLines.ToArray());
-      _loading = false;
+      try {
+        _code.Select(start, oldLen);
+        _code.SelectedText = newLine;
+      } finally { _loading = false; }
       try {
         int len = _code.Text.Length;
-        if (selLen > 0) {
-          int ss = Math.Max(0, Math.Min(selStart, len));
-          _code.Select(ss, Math.Min(selLen, len - ss));
+        if (newSelLenSafe(newSelStart, newSelEnd) > 0) {
+          int ss = Math.Max(0, Math.Min(newSelStart, len));
+          _code.Select(ss, Math.Min(newSelEnd, len) - ss);
         } else {
-          _code.Select(Math.Max(0, Math.Min(caret, len)), 0);
+          _code.Select(Math.Max(0, Math.Min(newCaret, len)), 0);
         }
         if (firstLine >= 0) _code.ScrollToLine(Math.Max(0, Math.Min(firstLine, Math.Max(0, _code.LineCount - 1))));
       } catch { }
       UpdateGutter();
-      MarkDirty();
+      return true;
     }
+
+    static int newSelLenSafe(int a, int b) { return b > a ? b - a : 0; }
 
     bool IsRunningThis() {
       return Engine.ActiveId == "qscript" && Engine.ActiveScriptName == _name;
@@ -778,6 +864,7 @@ namespace QmModern {
     public void ToggleRun() {
       if (_doc == null) return;
       if (IsRunningThis()) { Engine.StopAll(); SetStatus("正在停止…", Theme.Text2); return; }
+      if (!ValidateVarInputs()) return;
       ApplyFromUi();
       _doc.ReparseVars();
       string code = string.Join("\n", _doc.CodeLines.ToArray());

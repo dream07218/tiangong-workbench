@@ -9,7 +9,10 @@ on:
       - '源码/现代界面/**'
       - '脚本库/**'
       - '使用说明.md'
+      - 'README.md'
+      - 'CHANGELOG.md'
       - 'release-notes/**'
+      - 'tools/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
@@ -23,17 +26,12 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     permissions:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       release_date: ${{ steps.meta.outputs.release_date }}
-      setup_name: ${{ steps.relmeta.outputs.setup }}
-      setup_sha: ${{ steps.relmeta.outputs.hash }}
-      setup_size: ${{ steps.relmeta.outputs.size }}
-      winget_name: ${{ steps.relmeta.outputs.winget }}
-      winget_sha: ${{ steps.relmeta.outputs.winget_hash }}
 
     steps:
       - name: Checkout
@@ -47,196 +45,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Read VERSION and check version consistency
+      - name: Version checks, optional signing, builds, tests, gates and release metadata
         id: meta
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = ([IO.File]::ReadAllText((Join-Path $PWD 'VERSION'))).Trim()
-          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION 格式无效：$v" }
-          $asm = Get-Content -LiteralPath '源码\现代界面\AssemblyInfo.cs' -Raw
-          if ($asm -notmatch ('AssemblyVersion\("' + [regex]::Escape("$v.0") + '"\)')) { throw "AssemblyInfo.cs 的 AssemblyVersion 不是 $v.0" }
-          if ($asm -notmatch ('AssemblyFileVersion\("' + [regex]::Escape("$v.0") + '"\)')) { throw "AssemblyInfo.cs 的 AssemblyFileVersion 不是 $v.0" }
-          if ($asm -notmatch ('AssemblyInformationalVersion\("' + [regex]::Escape($v) + '"\)')) { throw "AssemblyInfo.cs 的 AssemblyInformationalVersion 不是 $v" }
-          $ins = Get-Content -LiteralPath 'installer\Installer.cs' -Raw
-          if ($ins -notmatch ('AppVersion = "' + [regex]::Escape($v) + '"')) { throw "installer/Installer.cs 的 AppVersion 不是 $v" }
-          $notes = "release-notes/v$v.md"
-          if (-not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明：$notes" }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "notes=$notes" >> $env:GITHUB_OUTPUT
-          "release_date=$((Get-Date).ToString('yyyy-MM-dd'))" >> $env:GITHUB_OUTPUT
-          Write-Host "版本一致性检查通过：$v"
-
-      - name: Detect optional code-signing secrets
-        id: signcfg
-        shell: pwsh
-        env:
-          TG_CERT_PFX_BASE64: ${{ secrets.TG_CERT_PFX_BASE64 }}
-        run: |
-          if ($env:TG_CERT_PFX_BASE64) {
-            "enabled=true" >> $env:GITHUB_OUTPUT
-            Write-Host '检测到 TG_CERT_PFX_BASE64：构建后将使用 signtool 签名安装包。'
-          } else {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host '未配置 TG_CERT_PFX_BASE64：安装包保持未签名（不会生成或使用自签证书）。'
-          }
-
-      - name: Import code-signing certificate (optional)
-        if: steps.signcfg.outputs.enabled == 'true'
         shell: pwsh
         env:
           TG_CERT_PFX_BASE64: ${{ secrets.TG_CERT_PFX_BASE64 }}
           TG_CERT_PFX_PASSWORD: ${{ secrets.TG_CERT_PFX_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pfx = Join-Path $env:RUNNER_TEMP ('tg_codesign_' + [guid]::NewGuid().ToString('N') + '.pfx')
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TG_CERT_PFX_BASE64))
-          $pwd = ConvertTo-SecureString -String $env:TG_CERT_PFX_PASSWORD -AsPlainText -Force
-          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pwd
-          if (-not $cert) { throw '导入 PFX 失败。' }
-          "TG_CERT_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
-          "TG_PFX_PATH=$pfx" >> $env:GITHUB_ENV
-          Write-Host "已导入代码签名证书，指纹 $($cert.Thumbprint)"
-
-      - name: Fetch pinned Roslyn compiler
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $csc = @(& ./installer/fetch-roslyn.ps1) | Select-Object -Last 1
-          if (-not $csc -or -not (Test-Path -LiteralPath $csc)) { throw '未能获取 Roslyn 编译器' }
-          Write-Host "csc=$csc"
-
-      - name: Build production main app and installer (deterministic, signs when cert configured)
-        shell: pwsh
-        run: ./installer/build-installer.ps1 -OutDir dist
-
-      - name: Build DEV_TOOLS installer for sandboxed E2E tests
-        shell: pwsh
-        run: ./installer/build-installer.ps1 -DevTools -OutDir dist-e2e
-
-      - name: Verify production installer has no test backdoors
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          $prod = [IO.File]::ReadAllBytes((Join-Path $PWD "dist\TianGong-Workbench-v$v-Setup.exe"))
-          $dev = [IO.File]::ReadAllBytes((Join-Path $PWD "dist-e2e\TianGong-Workbench-v$v-Setup.exe"))
-          function Test-BytesContain([byte[]]$hay, [string]$text) {
-            foreach ($enc in @([Text.Encoding]::Unicode, [Text.Encoding]::UTF8)) {
-              $needle = $enc.GetBytes($text)
-              $limit = $hay.Length - $needle.Length
-              for ($i = 0; $i -le $limit; $i++) {
-                if ($hay[$i] -eq $needle[0]) {
-                  $ok = $true
-                  for ($j = 1; $j -lt $needle.Length; $j++) { if ($hay[$i + $j] -ne $needle[$j]) { $ok = $false; break } }
-                  if ($ok) { return $true }
-                }
-              }
-            }
-            return $false
-          }
-          foreach ($marker in @('TIANGONG_TEST_ROOT', 'TIANGONG_TEST_FORCE_NONADMIN', 'TIANGONG_TEST_FAULT', '--ui-smoke')) {
-            if (Test-BytesContain $prod $marker) { throw "生产安装包含测试后门标记：$marker" }
-            if (-not (Test-BytesContain $dev $marker)) { throw "DEV_TOOLS 测试安装包缺少预期测试入口标记：$marker" }
-          }
-          Write-Host '生产安装包未包含任何 DEV_TOOLS 测试后门字符串。'
-
-      - name: Verify committed main app matches deterministic rebuild
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $committed = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $rebuilt = (Get-FileHash -LiteralPath 'dist\天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "committed=$committed"
-          Write-Host "rebuilt  =$rebuilt"
-          if ($committed -ne $rebuilt) {
-            throw '仓库根目录的 天工工作台.exe 与当前源码确定性重建结果不一致：请重新构建并提交主程序。'
-          }
-
-      - name: Reproducibility check (build twice and compare)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          ./installer/build-installer.ps1 -OutDir dist-again
-          $a = (Get-FileHash -LiteralPath 'dist\天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $b = (Get-FileHash -LiteralPath 'dist-again\天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "主程序: $a vs $b"
-          if ($a -ne $b) { throw '同一源码两次构建的主程序哈希不一致。' }
-          if ($env:TG_CERT_THUMBPRINT) {
-            Write-Host '已启用代码签名：安装包带时间戳签名，不比较两次签名后的哈希（主程序仍逐字节一致）。'
-          } else {
-            $sa = (Get-FileHash -LiteralPath "dist\TianGong-Workbench-v$v-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-            $sb = (Get-FileHash -LiteralPath "dist-again\TianGong-Workbench-v$v-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-            Write-Host "安装包: $sa vs $sb"
-            if ($sa -ne $sb) { throw '同一源码两次构建的安装包哈希不一致，确定性构建失败。' }
-          }
-
-      - name: Main app self-test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $report = Join-Path $env:RUNNER_TEMP 'selftest.txt'
-          if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report -Force }
-          $exe = Join-Path $PWD 'dist\天工工作台.exe'
-          $scripts = Join-Path $PWD '脚本库'
-          $p = Start-Process -FilePath $exe -ArgumentList @('--selftest', "`"$report`"", "`"$scripts`"") -PassThru -Wait
-          if (-not (Test-Path -LiteralPath $report)) { throw '自测未生成报告。' }
-          $text = [IO.File]::ReadAllText($report, [Text.Encoding]::UTF8)
-          $lines = $text -split "`r?`n"
-          $lines | Where-Object { $_ -match '自测报告|FAIL|合计:' } | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
-          if ($p.ExitCode -ne 0 -or $text -notmatch '合计: PASS (\d+) / FAIL 0') {
-            $lines | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
-            throw '主程序自测未全部通过。'
-          }
-
-      - name: Installer end-to-end test (DEV_TOOLS sandbox build)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          ./installer/test-installer.ps1 -Setup (Join-Path $PWD "dist-e2e\TianGong-Workbench-v$v-Setup.exe")
-
-      - name: Generate and validate winget manifest bundle
-        shell: pwsh
-        run: ./installer/make-winget-manifest.ps1 -ReleaseDate "${{ steps.meta.outputs.release_date }}"
-
-      - name: Compute release metadata, signature status and release notes
-        id: relmeta
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          $setupName = "TianGong-Workbench-v$v-Setup.exe"
-          $wingetName = "TianGong-Workbench-v$v-winget.zip"
-          $setup = Join-Path $PWD "dist\$setupName"
-          $winget = Join-Path $PWD "dist\$wingetName"
-          if (-not (Test-Path -LiteralPath $setup)) { throw "找不到安装包：$setup" }
-          if (-not (Test-Path -LiteralPath $winget)) { throw "找不到 winget 清单包：$winget" }
-          $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          $wingetHash = (Get-FileHash -LiteralPath $winget -Algorithm SHA256).Hash.ToLowerInvariant()
-          $size = (Get-Item -LiteralPath $setup).Length
-          $sig = Get-AuthenticodeSignature -FilePath $setup
-          if ($sig.Status -ne 'Valid' -and $sig.Status -ne 'NotSigned') { throw "安装包签名状态异常：$($sig.Status) $($sig.StatusMessage)" }
-          $signed = ($sig.Status -eq 'Valid')
-          if ($env:TG_CERT_THUMBPRINT -and -not $signed) { throw '已配置签名证书，但安装包未通过 Authenticode 校验。' }
-          $sigText = if ($signed) {
-            "已签名（Authenticode 校验通过：$($sig.SignerCertificate.Subject)）"
-          } else {
-            '未签名（未配置受信任代码签名证书；请核对下方 SHA256 后再运行）'
-          }
-          $notesPath = "release-notes/v$v.md"
-          $notes = [IO.File]::ReadAllText((Join-Path $PWD $notesPath), [Text.Encoding]::UTF8)
-          $notes = $notes.Replace('{{VERSION}}', $v).Replace('{{SHA256}}', $hash).Replace('{{SIZE}}', "$size").Replace('{{KB}}', "$([math]::Round($size / 1KB))").Replace('{{SIGNATURE}}', $sigText).Replace('{{DATE}}', (Get-Date -Format 'yyyy-MM-dd')).Replace('{{COMMIT}}', "${{ github.sha }}")
-          if ($notes -match '\{\{[A-Z]+\}\}') { throw '发布说明中仍存在未替换的占位符。' }
-          [IO.File]::WriteAllText((Join-Path $PWD 'dist\release-notes.md'), $notes, (New-Object System.Text.UTF8Encoding($false)))
-          "hash=$hash" >> $env:GITHUB_OUTPUT
-          "size=$size" >> $env:GITHUB_OUTPUT
-          "signed=$($signed.ToString().ToLower())" >> $env:GITHUB_OUTPUT
-          "setup=$setupName" >> $env:GITHUB_OUTPUT
-          "winget=$wingetName" >> $env:GITHUB_OUTPUT
-          "winget_hash=$wingetHash" >> $env:GITHUB_OUTPUT
-          Write-Host "SHA256=$hash size=$size signed=$signed wingetSHA=$wingetHash"
+        run: ./tools/release-build.ps1
 
       - name: Upload verified release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -250,18 +65,6 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Remove temporary signing certificate
-        if: always() && steps.signcfg.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          if ($env:TG_CERT_THUMBPRINT) {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($env:TG_CERT_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
-          }
-          if ($env:TG_PFX_PATH -and (Test-Path -LiteralPath $env:TG_PFX_PATH)) {
-            Remove-Item -LiteralPath $env:TG_PFX_PATH -Force -ErrorAction SilentlyContinue
-          }
-          Write-Host '已清理本次一次性 runner 上的临时证书与 PFX 文件。'
-
   publish:
     needs: build
     runs-on: windows-latest
@@ -269,204 +72,24 @@ jobs:
     environment: release
     permissions:
       contents: write
+
     steps:
+      - name: Checkout publish scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Download verified release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-assets
           path: dist
 
-      - name: Verify downloaded assets against build metadata
+      - name: Verify assets, enforce immutable release policy and publish GitHub Release
         shell: pwsh
         env:
-          SETUP_NAME: ${{ needs.build.outputs.setup_name }}
-          SETUP_SHA: ${{ needs.build.outputs.setup_sha }}
-          SETUP_SIZE: ${{ needs.build.outputs.setup_size }}
-          WINGET_NAME: ${{ needs.build.outputs.winget_name }}
-          WINGET_SHA: ${{ needs.build.outputs.winget_sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: dream07218/tiangong-workbench
           VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($name in @($env:SETUP_NAME, 'SHA256SUMS.txt', $env:WINGET_NAME, 'release-notes.md')) {
-            if (-not (Test-Path -LiteralPath (Join-Path 'dist' $name))) { throw "发布产物缺少文件：$name" }
-          }
-          $setupPath = Join-Path 'dist' $env:SETUP_NAME
-          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($setupHash -ne $env:SETUP_SHA) { throw '下载的安装包 SHA256 与构建记录不一致' }
-          if ((Get-Item -LiteralPath $setupPath).Length -ne [int64]$env:SETUP_SIZE) { throw '下载的安装包大小与构建记录不一致' }
-          $wingetPath = Join-Path 'dist' $env:WINGET_NAME
-          $wingetHash = (Get-FileHash -LiteralPath $wingetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($wingetHash -ne $env:WINGET_SHA) { throw '下载的 winget 清单包 SHA256 与构建记录不一致' }
-          $sums = [IO.File]::ReadAllText((Join-Path 'dist' 'SHA256SUMS.txt'), [Text.Encoding]::UTF8)
-          if ($sums -notmatch (([regex]::Escape($env:SETUP_SHA)) + '\s+' + [regex]::Escape($env:SETUP_NAME))) { throw 'SHA256SUMS.txt 未记录正确的安装包哈希' }
-          $notes = [IO.File]::ReadAllText((Join-Path 'dist' 'release-notes.md'), [Text.Encoding]::UTF8)
-          if ($notes -match '\{\{[A-Z]+\}\}' -or $notes.Length -lt 200 -or $notes -notmatch [regex]::Escape($env:SETUP_SHA)) { throw 'release-notes.md 内容不完整或与安装包哈希不一致' }
-          $tmp = Join-Path $env:RUNNER_TEMP ('tg_winget_check_' + [guid]::NewGuid().ToString('N'))
-          try {
-            Expand-Archive -LiteralPath $wingetPath -DestinationPath $tmp -Force
-            $files = @(Get-ChildItem -LiteralPath $tmp -Recurse -File)
-            if ($files.Count -ne 3) { throw "winget 清单包应恰好包含 3 个文件，实际 $($files.Count)" }
-            $verDir = Join-Path $tmp "manifests\t\TianGong\Workbench\$($env:VERSION)"
-            if (-not (Test-Path -LiteralPath $verDir)) { throw 'winget 清单包缺少当前版本目录' }
-            $all = ($files | ForEach-Object { $_.FullName }) -join "`n"
-            if ($all -notmatch [regex]::Escape("Workbench\$($env:VERSION)")) { throw 'winget 清单包包含其他版本目录' }
-          } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
-          Write-Host "发布资产复核通过：$($env:SETUP_NAME) ($($env:SETUP_SIZE) 字节, $env:SETUP_SHA)"
-
-      - name: Gate release immutability / recover interrupted tag-only publish
-        id: gate
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: dream07218/tiangong-workbench
-          TAG: v${{ needs.build.outputs.version }}
           TARGET_SHA: ${{ github.sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $repo = $env:GH_REPO
-          $tag = $env:TAG
-          $prevNative = $PSNativeCommandUseErrorActionPreference
-          $PSNativeCommandUseErrorActionPreference = $false
-          try {
-            $relJson = @(& gh api "repos/$repo/releases/tags/$tag" 2>$null) -join "`n"
-            $relExit = $LASTEXITCODE
-            if ($relExit -eq 0 -and $relJson.Trim().Length -gt 0) {
-              $rel = $relJson | ConvertFrom-Json
-              if ($rel.draft) {
-                throw "检测到草稿状态 Release $tag：草稿属于未完成发布，拒绝静默跳过并保持绿灯；请人工发布或删除草稿后重跑。"
-              }
-              $refJson = @(& gh api "repos/$repo/git/ref/tags/$tag" 2>$null) -join "`n"
-              if ($LASTEXITCODE -ne 0) { throw "Release $tag 存在但对应 tag 不存在，状态不一致。" }
-              $ref = $refJson | ConvertFrom-Json
-              $commitSha = $ref.object.sha
-              if ($ref.object.type -eq 'tag') {
-                $tagObjJson = @(& gh api "repos/$repo/git/tags/$($ref.object.sha)" 2>$null) -join "`n"
-                if ($LASTEXITCODE -ne 0) { throw "无法解析附注标签 $tag" }
-                $commitSha = ($tagObjJson | ConvertFrom-Json).object.sha
-              }
-              if ($commitSha -ne $env:TARGET_SHA) {
-                throw "Release $tag 已存在且指向提交 $commitSha，与当前提交 $($env:TARGET_SHA) 不一致；按不可变发布策略拒绝覆盖或移动标签，请提升 VERSION。"
-              }
-              "mode=verify_existing" >> $env:GITHUB_OUTPUT
-              Write-Host "Release $tag 已存在且指向当前提交：转入只读复核，不覆盖资产、不移动标签、不改写说明。"
-            } else {
-              $refJson = @(& gh api "repos/$repo/git/ref/tags/$tag" 2>$null) -join "`n"
-              $refExit = $LASTEXITCODE
-              if ($refExit -ne 0) {
-                "mode=create" >> $env:GITHUB_OUTPUT
-                Write-Host "Release 与 tag 均不存在：将新建 $tag。"
-              } else {
-                $ref = $refJson | ConvertFrom-Json
-                $commitSha = $ref.object.sha
-                if ($ref.object.type -eq 'tag') {
-                  $tagObjJson = @(& gh api "repos/$repo/git/tags/$($ref.object.sha)" 2>$null) -join "`n"
-                  if ($LASTEXITCODE -ne 0) { throw "无法解析附注标签 $tag" }
-                  $commitSha = ($tagObjJson | ConvertFrom-Json).object.sha
-                }
-                if ($commitSha -ne $env:TARGET_SHA) {
-                  throw "tag $tag 已存在但指向提交 $commitSha（当前提交 $($env:TARGET_SHA)）：可能是上次发布中断遗留的旧标签，拒绝移动不可变标签。"
-                }
-                "mode=recover_tag" >> $env:GITHUB_OUTPUT
-                Write-Host "tag $tag 已存在且指向当前提交但 Release 缺失：按 --verify-tag 仅补建缺失的 Release。"
-              }
-            }
-          } finally { $PSNativeCommandUseErrorActionPreference = $prevNative }
-          # gh api 探测不存在的 Release/tag 会返回 404；显式归零，避免 pwsh 把探测用的非零 $LASTEXITCODE 当作步骤失败。
-          exit 0
-
-      - name: Publish GitHub Release (immutable, never overwrites)
-        if: steps.gate.outputs.mode == 'create' || steps.gate.outputs.mode == 'recover_tag'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: dream07218/tiangong-workbench
-          TAG: v${{ needs.build.outputs.version }}
-          VERSION: ${{ needs.build.outputs.version }}
-          SETUP_NAME: ${{ needs.build.outputs.setup_name }}
-          WINGET_NAME: ${{ needs.build.outputs.winget_name }}
-          TARGET_SHA: ${{ github.sha }}
-          MODE: ${{ steps.gate.outputs.mode }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = $env:VERSION
-          $tag = $env:TAG
-          $assets = @(
-            (Join-Path $PWD "dist\$($env:SETUP_NAME)"),
-            (Join-Path $PWD 'dist\SHA256SUMS.txt'),
-            (Join-Path $PWD "dist\$($env:WINGET_NAME)")
-          )
-          foreach ($a in $assets) { if (-not (Test-Path -LiteralPath $a)) { throw "缺少发布资产：$a" } }
-          $notesFile = Join-Path $PWD 'dist\release-notes.md'
-          $prevNative = $PSNativeCommandUseErrorActionPreference
-          $PSNativeCommandUseErrorActionPreference = $false
-          try {
-            if ($env:MODE -eq 'recover_tag') {
-              gh release create $tag @assets --verify-tag --title "天工工作台 v$v" --notes-file $notesFile --latest
-            } else {
-              gh release create $tag @assets --target $env:TARGET_SHA --title "天工工作台 v$v" --notes-file $notesFile --latest
-            }
-            $createExit = $LASTEXITCODE
-            $viewJson = @(& gh api "repos/$($env:GH_REPO)/releases/tags/$tag" 2>$null) -join "`n"
-            $viewExit = $LASTEXITCODE
-          } finally { $PSNativeCommandUseErrorActionPreference = $prevNative }
-          if ($createExit -ne 0) {
-            if ($viewExit -eq 0 -and $viewJson.Trim().Length -gt 0) {
-              $rel = $viewJson | ConvertFrom-Json
-              if (-not $rel.draft -and $rel.tag_name -eq $tag) {
-                Write-Host "gh release create 返回退出码 $createExit，但 Release $tag 已实际创建，继续执行远端资产完整性复核。"
-              } else { throw "gh release create 失败（退出码 $createExit）" }
-            } else {
-              throw "gh release create 失败（退出码 $createExit）"
-            }
-          } else {
-            Write-Host "gh release create 成功（退出码 0）。"
-          }
-
-      - name: Verify published release assets and notes on GitHub
-        if: always() && steps.gate.outcome == 'success' && steps.gate.outputs.mode != ''
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: dream07218/tiangong-workbench
-          TAG: v${{ needs.build.outputs.version }}
-          SETUP_NAME: ${{ needs.build.outputs.setup_name }}
-          SETUP_SHA: ${{ needs.build.outputs.setup_sha }}
-          SETUP_SIZE: ${{ needs.build.outputs.setup_size }}
-          WINGET_NAME: ${{ needs.build.outputs.winget_name }}
-          WINGET_SHA: ${{ needs.build.outputs.winget_sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $repo = $env:GH_REPO
-          $tag = $env:TAG
-          $prevNative = $PSNativeCommandUseErrorActionPreference
-          $PSNativeCommandUseErrorActionPreference = $false
-          try {
-            $relJson = @(& gh api "repos/$repo/releases/tags/$tag" 2>$null) -join "`n"
-            $relExit = $LASTEXITCODE
-          } finally { $PSNativeCommandUseErrorActionPreference = $prevNative }
-          if ($relExit -ne 0 -or $relJson.Trim().Length -eq 0) { throw "无法读取 Release $tag：发布未成功或无权访问。" }
-          $rel = $relJson | ConvertFrom-Json
-          if ($rel.draft) { throw "Release $tag 仍是草稿状态。" }
-          if ($rel.tag_name -ne $tag) { throw "Release tag_name 不匹配：$($rel.tag_name)" }
-          $expected = @{
-            $env:SETUP_NAME = @{ Sha = $env:SETUP_SHA; Size = [int64]$env:SETUP_SIZE }
-            'SHA256SUMS.txt' = @{ Sha = (Get-FileHash -LiteralPath 'dist\SHA256SUMS.txt' -Algorithm SHA256).Hash.ToLowerInvariant(); Size = [int64](Get-Item -LiteralPath 'dist\SHA256SUMS.txt').Length }
-            $env:WINGET_NAME = @{ Sha = $env:WINGET_SHA; Size = [int64](Get-Item -LiteralPath (Join-Path 'dist' $env:WINGET_NAME)).Length }
-          }
-          $assets = @($rel.assets)
-          if ($assets.Count -ne $expected.Count) { throw "Release $tag 资产数量异常：期望 $($expected.Count) 个，实际 $($assets.Count) 个。" }
-          foreach ($name in $expected.Keys) {
-            $asset = @($assets | Where-Object { $_.name -eq $name })
-            if ($asset.Count -ne 1) { throw "Release $tag 缺少资产或存在重名：$name" }
-            $a = $asset[0]
-            if ($a.state -ne 'uploaded') { throw "资产 $name 状态不是 uploaded：$($a.state)" }
-            if ([int64]$a.size -ne $expected[$name].Size) { throw "资产 $name 大小不一致：远端 $($a.size) 本地 $($expected[$name].Size)" }
-            $expectedDigest = 'sha256:' + $expected[$name].Sha
-            if (-not $a.digest -or $a.digest.ToLowerInvariant() -ne $expectedDigest) { throw "资产 $name 的 GitHub digest 与本机 SHA256 不一致：远端 $($a.digest) 期望 $expectedDigest" }
-            Write-Host "资产复核通过：$name size=$($a.size) digest=$($a.digest)"
-          }
-          $body = [string]$rel.body
-          if ($body.Length -lt 200) { throw 'Release 说明正文异常偏短。' }
-          if ($body -match '\{\{[A-Z_]+\}\}') { throw 'Release 说明仍含未替换占位符。' }
-          if ($body -notmatch [regex]::Escape($env:SETUP_SHA)) { throw 'Release 说明未包含正确的安装包 SHA256。' }
-          Write-Host "Release 远端复核通过：$($rel.html_url)（模式 ${{ steps.gate.outputs.mode }}）"
+        run: ./tools/release-publish.ps1
