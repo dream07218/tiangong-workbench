@@ -19,25 +19,45 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Build main app deterministically
-        shell: pwsh
-        run: |
-          ./源码/现代界面/build-app.ps1
-          $h = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "built_exe_sha256=$h"
-          Write-Host "size=$((Get-Item -LiteralPath '天工工作台.exe').Length)"
-          Write-Host "api_sha=$(((Invoke-RestMethod -Uri ('https://api.github.com/repos/${{ github.repository }}/contents/' + [uri]::EscapeDataString('天工工作台.exe') + '?ref=main')).sha))"
-      - name: Commit rebuilt exe via Contents API
+      - name: Build and diagnose
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
           $repo = '${{ github.repository }}'
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
-          $path = [uri]::EscapeDataString('天工工作台.exe')
-          $info = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$path?ref=main"
+          function Put-Text([string]$path, [string]$text) {
+            $ep = [uri]::EscapeDataString($path)
+            $info = $null
+            try { $info = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$ep?ref=main" } catch { }
+            $body = @{ message = 'chore: 临时构建诊断'; content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)); branch = 'main' }
+            if ($info -and $info.sha) { $body.sha = $info.sha }
+            Invoke-RestMethod -Method Put -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$ep" -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) -ContentType 'application/json; charset=utf-8' | Out-Null
+          }
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add('PWD=' + $PWD.Path)
+          $lines.Add('git_head=' + (git rev-parse HEAD))
+          $lines.Add('files=' + ((Get-ChildItem -Name | Select-Object -First 5) -join ','))
+          $code = 1
+          try {
+            $out = & ./源码/现代界面/build-app.ps1 *>&1
+            $code = $LASTEXITCODE
+            foreach ($l in $out) { $lines.Add([string]$l) }
+          } catch {
+            $lines.Add('EXCEPTION: ' + ($_ | Out-String))
+            if ($_.Exception -and $_.Exception.InnerException) { $lines.Add('INNER: ' + ($_.Exception.InnerException | Out-String)) }
+            $code = 99
+          }
+          $lines.Add('build_exit=' + $code)
+          if (Test-Path -LiteralPath '天工工作台.exe') {
+            $lines.Add('exe_sha=' + (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant())
+            $lines.Add('exe_size=' + (Get-Item -LiteralPath '天工工作台.exe').Length)
+          }
+          Put-Text '_diag_v412.txt' (($lines -join "`n") + "`n")
+          if ($code -ne 0) { throw "build failed exit=$code" }
+          $ep = [uri]::EscapeDataString('天工工作台.exe')
+          $info = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$ep?ref=main"
           $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PWD '天工工作台.exe')))
           $body = @{ message = 'chore: 更新 v4.1.2 主程序二进制（确定性构建）'; content = $b64; sha = $info.sha; branch = 'main' } | ConvertTo-Json -Compress
-          $res = Invoke-RestMethod -Method Put -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$path" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8'
+          $res = Invoke-RestMethod -Method Put -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$ep" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8'
           Write-Host ('committed=' + $res.commit.sha)
