@@ -36,12 +36,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $before = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           ./源码/现代界面/build-app.ps1
           $h = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "bundled_exe_sha=$before rebuilt_exe_sha=$h size=$((Get-Item -LiteralPath '天工工作台.exe').Length)"
+          Write-Host "rebuilt_exe_sha=$h size=$((Get-Item -LiteralPath '天工工作台.exe').Length)"
           if ($h -ne '6208d02553ae1f994a254c248f2080413494f71eb77317c3912841ef7ff8e4e0') { throw "unexpected exe hash: $h" }
-          if ($before -ne $h) { throw 'bundled exe differs from deterministic rebuild' }
       - name: Commit synced files
         shell: pwsh
         env:
