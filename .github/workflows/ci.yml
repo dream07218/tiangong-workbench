@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build-and-test:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout
@@ -28,123 +28,17 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Read VERSION
-        id: meta
+      - name: Privacy, deterministic build, self-test, E2E, docs gate and winget
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = ([IO.File]::ReadAllText((Join-Path $PWD 'VERSION'))).Trim()
-          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "VERSION 格式无效：$v" }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          "release_date=$((Get-Date).ToString('yyyy-MM-dd'))" >> $env:GITHUB_OUTPUT
-
-      - name: Fetch pinned Roslyn compiler
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $csc = @(& ./installer/fetch-roslyn.ps1) | Select-Object -Last 1
-          if (-not $csc -or -not (Test-Path -LiteralPath $csc)) { throw '未能获取 Roslyn 编译器' }
-          Write-Host "csc=$csc"
-
-      - name: Build production main app and installer (deterministic)
-        shell: pwsh
-        run: ./installer/build-installer.ps1 -OutDir dist
-
-      - name: Build DEV_TOOLS installer for sandboxed E2E tests
-        shell: pwsh
-        run: ./installer/build-installer.ps1 -DevTools -OutDir dist-e2e
-
-      - name: Verify production installer has no test backdoors
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          $prodPath = Join-Path $PWD "dist\TianGong-Workbench-v$v-Setup.exe"
-          $devPath = Join-Path $PWD "dist-e2e\TianGong-Workbench-v$v-Setup.exe"
-          $prod = [IO.File]::ReadAllBytes($prodPath)
-          $dev = [IO.File]::ReadAllBytes($devPath)
-          function Test-BytesContain([byte[]]$hay, [string]$text) {
-            foreach ($enc in @([Text.Encoding]::Unicode, [Text.Encoding]::UTF8)) {
-              $needle = $enc.GetBytes($text)
-              $limit = $hay.Length - $needle.Length
-              for ($i = 0; $i -le $limit; $i++) {
-                if ($hay[$i] -eq $needle[0]) {
-                  $ok = $true
-                  for ($j = 1; $j -lt $needle.Length; $j++) { if ($hay[$i + $j] -ne $needle[$j]) { $ok = $false; break } }
-                  if ($ok) { return $true }
-                }
-              }
-            }
-            return $false
-          }
-          foreach ($marker in @('TIANGONG_TEST_ROOT', 'TIANGONG_TEST_FORCE_NONADMIN', 'TIANGONG_TEST_FAULT', '--ui-smoke')) {
-            if (Test-BytesContain $prod $marker) { throw "生产安装包含测试后门标记：$marker" }
-            if (-not (Test-BytesContain $dev $marker)) { throw "DEV_TOOLS 测试安装包缺少预期测试入口标记：$marker" }
-          }
-          Write-Host '生产安装包未包含任何 DEV_TOOLS 测试后门字符串。'
-
-      - name: Verify committed main app matches deterministic rebuild
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $committed = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          $rebuilt = (Get-FileHash -LiteralPath 'dist\天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "committed=$committed"
-          Write-Host "rebuilt  =$rebuilt"
-          if ($committed -ne $rebuilt) {
-            throw '仓库根目录的 天工工作台.exe 与当前源码确定性重建结果不一致：请重新构建并提交主程序。'
-          }
-
-      - name: Reproducibility check (build twice and compare)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          ./installer/build-installer.ps1 -OutDir dist-again
-          $names = @('天工工作台.exe', "TianGong-Workbench-v$v-Setup.exe")
-          foreach ($name in $names) {
-            $a = (Get-FileHash -LiteralPath (Join-Path 'dist' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            $b = (Get-FileHash -LiteralPath (Join-Path 'dist-again' $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            Write-Host ("{0}: {1} vs {2}" -f $name, $a, $b)
-            if ($a -ne $b) { throw "同一源码两次构建的 $name 哈希不一致，确定性构建失败。" }
-          }
-
-      - name: Main app self-test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $report = Join-Path $env:RUNNER_TEMP 'selftest.txt'
-          if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report -Force }
-          $exe = Join-Path $PWD 'dist\天工工作台.exe'
-          $scripts = Join-Path $PWD '脚本库'
-          $p = Start-Process -FilePath $exe -ArgumentList @('--selftest', "`"$report`"", "`"$scripts`"") -PassThru -Wait
-          if (-not (Test-Path -LiteralPath $report)) { throw '自测未生成报告。' }
-          $text = [IO.File]::ReadAllText($report, [Text.Encoding]::UTF8)
-          $lines = $text -split "`r?`n"
-          $lines | Where-Object { $_ -match '自测报告|FAIL|合计:' } | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
-          if ($p.ExitCode -ne 0 -or $text -notmatch '合计: PASS (\d+) / FAIL 0') {
-            $lines | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
-            throw '主程序自测未全部通过。'
-          }
-
-      - name: Installer end-to-end test (DEV_TOOLS sandbox build)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = "${{ steps.meta.outputs.version }}"
-          ./installer/test-installer.ps1 -Setup (Join-Path $PWD "dist-e2e\TianGong-Workbench-v$v-Setup.exe")
-
-      - name: Generate and validate winget manifest bundle
-        shell: pwsh
-        run: ./installer/make-winget-manifest.ps1 -ReleaseDate "${{ steps.meta.outputs.release_date }}"
+        run: ./tools/ci-run.ps1
 
       - name: Upload verification artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tiangong-ci-${{ github.run_number }}
           path: |
-            dist/TianGong-Workbench-v${{ steps.meta.outputs.version }}-Setup.exe
+            dist/TianGong-Workbench-v*-Setup.exe
             dist/SHA256SUMS.txt
-            dist/TianGong-Workbench-v${{ steps.meta.outputs.version }}-winget.zip
+            dist/TianGong-Workbench-v*-winget.zip
           retention-days: 7
           if-no-files-found: error
