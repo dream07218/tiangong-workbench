@@ -6,41 +6,30 @@ on:
       - '.github/workflows/_sync_e2e_diag.yml'
 
 permissions:
-  contents: write
-  actions: write
+  actions: read
+  contents: read
 
 jobs:
-  sync:
-    if: github.actor != 'github-actions[bot]'
+  diag:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - name: Apply E2E fix patch
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
-          & curl.exe -fL --retry 3 --max-time 120 -A $ua -e 'https://qu.ax/' -o patch.zip 'https://qu.ax/x/QKQUp.zip'
-          if ($LASTEXITCODE -ne 0) { throw "curl failed: $LASTEXITCODE" }
-          $sha = (Get-FileHash patch.zip -Algorithm SHA256).Hash.ToLower()
-          if ($sha -ne '8b8df8c821f8abc7b7fd719ce1846c56c090cb550a59306060ef45039fc9fa4a') { throw "patch hash mismatch: $sha" }
-          Expand-Archive -LiteralPath patch.zip -DestinationPath . -Force
-          Remove-Item -LiteralPath patch.zip -Force
-          git config core.autocrlf false
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- installer/test-installer.ps1
-          git commit -m 'fix(installer): normalize TEMP to long path in E2E test for CI runners'
-          if ($LASTEXITCODE -ne 0) { throw "commit failed: $LASTEXITCODE" }
-          git push origin HEAD:main
-          if ($LASTEXITCODE -ne 0) { throw "push failed: $LASTEXITCODE" }
-      - name: Trigger Release workflow on updated main
+      - name: Fetch failed publish job log
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: dream07218/tiangong-workbench
         run: |
-          gh workflow run release.yml --ref main
-          Write-Host "dispatch exit=$LASTEXITCODE"
-          if ($LASTEXITCODE -ne 0) { Write-Host '::warning title=dispatch::workflow_dispatch failed' }
+          $ErrorActionPreference = 'Continue'
+          $log = (& gh run view 52891330905 --job 163744304095 --log 2>&1 | Out-String)
+          Write-Host "loglen=$($log.Length)"
+          $lines = $log -split "`r?`n"
+          $sel = $lines | Where-Object { $_ -match 'Gate release|gh api|mode=|Release|tag v|TARGET_SHA|throw|Error|error|Process completed|Not Found|exit code|gh:' } | Select-Object -Last 30
+          $i = 0
+          foreach ($l in $sel) {
+            $i++
+            $m = ($l -replace "`r?`n", ' ')
+            if ($m.Length -gt 500) { $m = $m.Substring($m.Length - 500) }
+            Write-Host "::notice title=GATE_LOG_$i::$m"
+          }
+          if (-not $sel) { Write-Host "::notice title=GATE_LOG::no matching lines" }
