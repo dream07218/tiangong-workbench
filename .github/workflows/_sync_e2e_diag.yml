@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - name: Fetch failed publish job log tail
+      - name: Fetch failed publish gate step trailing output
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -24,19 +24,21 @@ jobs:
           $log = (& gh run view 52891330905 --job 163744304095 --log 2>&1 | Out-String)
           $clean = $log -replace "`e\[[0-9;]*m", ''
           $lines = $clean -split "`r?`n"
-          $idx = -1
-          for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'Gate release immutability / recover interrupted tag-only publish') { $idx = $i } }
-          if ($idx -lt 0) { $idx = [Math]::Max(0, $lines.Count - 40) }
-          $tail = $lines[$idx..([Math]::Min($lines.Count - 1, $idx + 120))] | Where-Object { $_.Trim().Length -gt 0 -and $_ -notmatch '^publish\s+Gate release immutability' }
-          $pick = @()
-          foreach ($l in $tail) {
-            if ($l -match 'Error|error|Exception|throw|At line|At .*char|Process completed|exit code|Traceback|Terminating|未处理|失败|拒绝|不一致|Cannot|not recognized|GITHUB_OUTPUT') { $pick += $l }
+          $last = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^publish\s+Gate release immutability') { $last = $i } }
+          $out = @()
+          if ($last -ge 0) {
+            for ($i = $last + 1; $i -lt $lines.Count -and $out.Count -lt 20; $i++) {
+              $l = $lines[$i]
+              if ($l -match '^publish\s+Complete job') { break }
+              if ($l.Trim().Length -gt 0) { $out += ($l -replace '^publish\s+Gate release immutability[^\t]*\t[^\t]*\t', '') }
+            }
           }
-          if ($pick.Count -eq 0) { $pick = @($tail | Select-Object -Last 12) }
           $k = 0
-          foreach ($l in ($pick | Select-Object -Last 12)) {
+          foreach ($l in $out) {
             $k++
             $m = ($l -replace "`r?`n", ' ').Trim()
             if ($m.Length -gt 700) { $m = $m.Substring($m.Length - 700) }
-            Write-Host "::notice title=GATE2_$k::$m"
+            Write-Host "::notice title=GATE3_$k::$m"
           }
+          if ($out.Count -eq 0) { Write-Host "::notice title=GATE3::no tail lines last=$last total=$($lines.Count)" }
