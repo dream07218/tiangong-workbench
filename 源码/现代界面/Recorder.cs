@@ -85,6 +85,21 @@ namespace QmModern {
       ActionCount++;
     }
 
+    public void MiddleClick(int x, int y) {
+      PushDelay(Now());
+      Lines.Add("MoveTo " + x + ", " + y);
+      Lines.Add("MiddleClick 1");
+      ActionCount++;
+    }
+
+    /// <summary>记录一次鼠标滚轮事件：delta 正数向上滚、负数向下滚（Windows 每格 120）。</summary>
+    public void Wheel(int delta) {
+      if (delta == 0) return;
+      PushDelay(Now());
+      Lines.Add("MouseWheel " + delta.ToString());
+      ActionCount++;
+    }
+
     /// <summary>把录制结果写入脚本库，返回生成的 .Q 路径。</summary>
     public static string SaveScript(string dir, MacroSession s) {
       s.ReleaseHeldModifiers();

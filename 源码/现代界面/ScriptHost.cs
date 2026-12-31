@@ -28,6 +28,7 @@ namespace QmModern {
     void KeyUp(int vk);
     void SayString(string text);
     void MouseClick(MouseButtonKind button, int count);
+    void MouseWheel(int delta);
     void MouseMoveTo(int x, int y);
     void MouseMoveRel(int dx, int dy);
     void SaveMousePos();
@@ -93,6 +94,8 @@ namespace QmModern {
     Func<bool> stop;
     int savedX = -1, savedY = -1;
     readonly HashSet<int> _heldKeys = new HashSet<int>();
+    static readonly object HeldKeysGate = new object();
+    static readonly Dictionary<int, int> HeldKeyCounts = new Dictionary<int, int>();
     public string ScriptDirectory = "";
 
     public Win32ScriptHost(Func<bool> stopRequested) { stop = stopRequested; }
@@ -116,7 +119,7 @@ namespace QmModern {
       }
     }
 
-    INPUT MakeKey(int vk, bool up) {
+    static INPUT MakeKey(int vk, bool up) {
       INPUT a = new INPUT();
       a.type = 1;
       a.U.ki.wVk = (ushort)vk;
@@ -125,19 +128,71 @@ namespace QmModern {
       return a;
     }
 
-    public void KeyDown(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, false) }; Win.SendInput(1, a, Native.InputSize); _heldKeys.Add(vk); }
-    public void KeyUp(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, true) }; Win.SendInput(1, a, Native.InputSize); _heldKeys.Remove(vk); }
+    public void KeyDown(int vk) {
+      INPUT[] a = new INPUT[] { MakeKey(vk, false) };
+      Win.SendInput(1, a, Native.InputSize);
+      lock (HeldKeysGate) {
+        if (_heldKeys.Add(vk)) {
+          int c;
+          HeldKeyCounts.TryGetValue(vk, out c);
+          HeldKeyCounts[vk] = c + 1;
+        }
+      }
+    }
+    public void KeyUp(int vk) {
+      INPUT[] a = new INPUT[] { MakeKey(vk, true) };
+      Win.SendInput(1, a, Native.InputSize);
+      lock (HeldKeysGate) {
+        if (_heldKeys.Remove(vk)) {
+          int c;
+          if (HeldKeyCounts.TryGetValue(vk, out c)) {
+            if (c <= 1) HeldKeyCounts.Remove(vk);
+            else HeldKeyCounts[vk] = c - 1;
+          }
+        }
+      }
+    }
 
-    /// <summary>脚本结束/停止时释放由 KeyDown 按下但尚未 KeyUp 的键，防止按键卡住。</summary>
-    public void ReleaseHeldKeys() {
-      if (_heldKeys.Count == 0) return;
-      int[] keys = new int[_heldKeys.Count];
-      _heldKeys.CopyTo(keys);
+    static void SendKeyUp(int[] keys) {
+      if (keys == null || keys.Length == 0) return;
       Array.Sort(keys);
-      _heldKeys.Clear();
       foreach (int vk in keys) {
         try { INPUT[] a = new INPUT[] { MakeKey(vk, true) }; Win.SendInput(1, a, Native.InputSize); } catch { }
       }
+    }
+
+    /// <summary>脚本结束/停止时只释放本宿主通过 KeyDown 按下但尚未 KeyUp 的键，避免误释放新脚本按住的键。</summary>
+    public void ReleaseHeldKeys() {
+      List<int> release = new List<int>();
+      lock (HeldKeysGate) {
+        if (_heldKeys.Count == 0) return;
+        foreach (int vk in _heldKeys) {
+          int c;
+          if (HeldKeyCounts.TryGetValue(vk, out c)) {
+            if (c <= 1) { HeldKeyCounts.Remove(vk); release.Add(vk); }
+            else HeldKeyCounts[vk] = c - 1;
+          }
+        }
+        _heldKeys.Clear();
+      }
+      SendKeyUp(release.ToArray());
+    }
+
+    /// <summary>窗口关闭兜底：跨宿主释放所有仍按住的键，避免脚本线程未及时退出时遗留按键。</summary>
+    public static void ForceReleaseAllHeldKeys() {
+      int[] keys;
+      lock (HeldKeysGate) {
+        if (HeldKeyCounts.Count == 0) return;
+        keys = new int[HeldKeyCounts.Count];
+        HeldKeyCounts.Keys.CopyTo(keys, 0);
+        HeldKeyCounts.Clear();
+      }
+      SendKeyUp(keys);
+    }
+
+    public void MouseWheel(int delta) {
+      if (StopRequested()) throw new QStopException();
+      Native.SendWheel(delta);
     }
 
     public void SayString(string text) {
@@ -213,14 +268,15 @@ namespace QmModern {
     public int RunCommand(string cmd, bool wait, int windowStyle) {
       if (string.IsNullOrWhiteSpace(cmd)) throw new InvalidOperationException("启动程序失败：命令为空。");
       string file, args;
-      SplitCommandLine(cmd.Trim(), out file, out args);
+      SplitCommandLine(cmd.Trim(), ScriptDirectory, out file, out args);
       if (file.Length == 0) throw new InvalidOperationException("启动程序失败：命令为空。");
-      if (wait) return RunCommandAndWait(file, args, windowStyle);
+      if (wait) return RunCommandAndWait(file, args, windowStyle, ScriptDirectory);
       ProcessStartInfo psi = new ProcessStartInfo();
       psi.FileName = file;
       psi.Arguments = args;
       psi.UseShellExecute = true;
       psi.WindowStyle = MapWindowStyle(windowStyle);
+      try { psi.WorkingDirectory = ScriptDirectory ?? ""; } catch { }
       try {
         using (Process p = Process.Start(psi)) {
           if (p == null) return 0;
@@ -234,7 +290,7 @@ namespace QmModern {
 
     // wait=True 统一走 ShellExecuteEx + SEE_MASK_NOCLOSEPROCESS：既能通过 PATH/文件关联/快捷方式/UAC 启动，
     // 又能拿到真实进程句柄等待退出并读取退出码；仅当目标由已运行的单实例程序（如浏览器 URL）接管时没有新进程句柄
-    int RunCommandAndWait(string file, string args, int windowStyle) {
+    int RunCommandAndWait(string file, string args, int windowStyle, string workDir) {
       int show;
       switch (windowStyle) {
         case 0: show = 0; break;   // SW_HIDE
@@ -248,6 +304,7 @@ namespace QmModern {
       sei.lpVerb = "open";
       sei.lpFile = file;
       sei.lpParameters = string.IsNullOrEmpty(args) ? null : args;
+      sei.lpDirectory = string.IsNullOrEmpty(workDir) ? null : workDir;
       sei.nShow = show;
       try {
         // ShellExecuteEx 可能加载 Shell 扩展（COM），必须在 STA 线程调用；脚本工作线程是 MTA，这里用短命 STA 线程只负责发起并取回进程句柄
@@ -326,20 +383,44 @@ namespace QmModern {
     }
 
     public static void SplitCommandLine(string text, out string file, out string args) {
+      SplitCommandLine(text, null, out file, out args);
+    }
+
+    /// <summary>解析命令；指定 baseDir（脚本所在目录）时，把相对路径且在该目录下存在的可执行文件解析为绝对路径。</summary>
+    public static void SplitCommandLine(string text, string baseDir, out string file, out string args) {
       file = ""; args = "";
       if (text.Length == 0) return;
       if (text[0] == '"') {
         int end = text.IndexOf('"', 1);
         if (end < 0) throw new ArgumentException("启动程序失败：命令路径的引号未闭合（" + text + "）。");
+        if (end == 1) throw new ArgumentException("启动程序失败：命令路径为空（\"\"）。");
         file = text.Substring(1, end - 1);
         args = text.Substring(end + 1).TrimStart();
-        return;
+      } else {
+        if (text.IndexOf(' ') < 0 && text.IndexOf('\t') < 0) { file = text; }
+        else
+        {
+          bool fullExists = false;
+          try { fullExists = File.Exists(text); } catch { }
+          if (fullExists) { file = text; }
+          else
+          {
+            int sp = text.IndexOfAny(new char[] { ' ', '\t' });
+            file = text.Substring(0, sp);
+            args = text.Substring(sp + 1).TrimStart();
+          }
+        }
       }
-      if (text.IndexOf(' ') < 0 && text.IndexOf('\t') < 0) { file = text; return; }
-      try { if (File.Exists(text)) { file = text; return; } } catch { }
-      int sp = text.IndexOfAny(new char[] { ' ', '\t' });
-      file = text.Substring(0, sp);
-      args = text.Substring(sp + 1).TrimStart();
+      ResolveRelativeFile(baseDir, ref file);
+    }
+
+    static void ResolveRelativeFile(string baseDir, ref string file) {
+      if (string.IsNullOrEmpty(file) || string.IsNullOrEmpty(baseDir)) return;
+      try {
+        if (Path.IsPathRooted(file)) return;
+        string candidate = Path.GetFullPath(Path.Combine(baseDir, file));
+        if (File.Exists(candidate)) file = candidate;
+      } catch { }
     }
 
     public string RegRead(string path) {
@@ -449,6 +530,7 @@ namespace QmModern {
       string k = button == MouseButtonKind.Right ? "RightClick:" : (button == MouseButtonKind.Middle ? "MiddleClick:" : "LeftClick:");
       Acts.Add(k + count);
     }
+    public void MouseWheel(int delta) { Acts.Add("Wheel:" + delta); }
     public void MouseMoveTo(int x, int y) { sx = x; sy = y; Acts.Add("MoveTo:" + x + "," + y); }
     public void MouseMoveRel(int dx, int dy) { sx += dx; sy += dy; Acts.Add("MoveR:" + dx + "," + dy); }
     public void SaveMousePos() { Acts.Add("SaveMousePos"); }

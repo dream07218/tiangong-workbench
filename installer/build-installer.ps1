@@ -193,9 +193,10 @@ try {
     Write-Host '未配置代码签名证书（TG_CERT_THUMBPRINT），安装包保持未签名。'
   }
 
-  # 5. 校验文件（放在 dist 中随 Release 一起上传）
+  # 5. 校验文件（放在 dist 中随 Release 一起上传）：只列出实际随 Release 发布的安装包，
+  # 不列未上传的单文件主程序（主程序已内嵌在安装包里，避免校验清单出现下载不到的资产）。
   $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-  $sums = "$setupHash  $setupName`n$appHash  天工工作台.exe`n"
+  $sums = "$setupHash  $setupName`n"
   [IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), $sums, $utf8NoBom)
 
   Write-Host ("构建完成: {0} ({1} 字节)" -f $setup, (Get-Item -LiteralPath $setup).Length)

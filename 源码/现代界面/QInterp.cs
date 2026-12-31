@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace QmModern {
@@ -171,6 +173,7 @@ namespace QmModern {
   abstract class St { public int Line; }
   class Block { public List<St> Stmts = new List<St>(); }
   class AssignSt : St { public string Name; public Expr Value; }
+  class MemberAssignSt : St { public Expr Target; public string Name; public Expr Value; }
   class DimSt : St { public List<string> Names = new List<string>(); }
   class CommandSt : St { public string Name; public List<Expr> Args; }
   class CallSt : St { public Expr Call; }
@@ -379,7 +382,7 @@ namespace QmModern {
         if (pos < toks.Count) throw new QError(curLine, "赋值语句有多余内容");
         return new AssignSt { Line = curLine, Name = name, Value = val };
       }
-      // 成员调用语句  Obj.Run "xx"  /  Obj.Method(...)  /  Obj.A.B "xx"
+      // 成员调用语句  Obj.Run "xx"  /  Obj.Method(...)  /  Obj.A.B "xx"  /  Obj.Prop = 值
       if (IsOp(Next, ".")) {
         pos = 1;
         Expr target = new VarE { Name = toks[0].Text, Line = curLine };
@@ -389,6 +392,12 @@ namespace QmModern {
           mem = NeedId();
           if (IsOp(Cur, ".")) { target = new MemberE { Target = target, Name = mem, Line = curLine }; mem = null; }
           else break;
+        }
+        if (mem != null && IsOp(Cur, "=")) {
+          pos++;
+          Expr val = ParseExpr();
+          if (pos < toks.Count) throw new QError(curLine, "赋值语句有多余内容");
+          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Value = val };
         }
         List<Expr> margs = new List<Expr>();
         if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); }
@@ -623,6 +632,12 @@ namespace QmModern {
           mem = NeedId();
           if (IsOp(Cur, ".")) { target = new MemberE { Target = target, Name = mem, Line = curLine }; mem = null; }
           else break;
+        }
+        if (mem != null && IsOp(Cur, "=")) {
+          pos++;
+          Expr v = ParseExpr();
+          ExpectInlineEnd(allowElse);
+          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Value = v };
         }
         List<Expr> margs = new List<Expr>();
         if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); }
@@ -920,7 +935,65 @@ namespace QmModern {
   class QPluginRoot : QObj { }
   class QPluginSys : QObj { }
   class QPluginWeb : QObj { }
+  class QPluginFile : QObj { }
+  class QPluginWindow : QObj { }
   class QGenericCom : QObj { public object Raw; }
+
+  /// <summary>Plugin.Window 使用的只读窗口查询与窗口操作（当前交互桌面顶层窗口）。</summary>
+  static class QPluginWindowApi {
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr hWnd, int x, int y, int w, int h, bool repaint);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    public static string TitleOf(IntPtr h) {
+      if (h == IntPtr.Zero) return "";
+      StringBuilder sb = new StringBuilder(512);
+      int n = GetWindowText(h, sb, sb.Capacity);
+      return n > 0 ? sb.ToString() : "";
+    }
+
+    public static IntPtr Find(string title) {
+      if (string.IsNullOrEmpty(title)) return GetForegroundWindow();
+      IntPtr found = IntPtr.Zero;
+      EnumWindows(delegate(IntPtr h, IntPtr lp) {
+        if (!IsWindowVisible(h)) return true;
+        string t = TitleOf(h);
+        if (t.Length > 0 && t.IndexOf(title, StringComparison.OrdinalIgnoreCase) >= 0) { found = h; return false; }
+        return true;
+      }, IntPtr.Zero);
+      return found;
+    }
+
+    public static bool Exists(IntPtr h) { return h != IntPtr.Zero && IsWindow(h); }
+
+    public static string Title(IntPtr h) {
+      if (h == IntPtr.Zero) h = GetForegroundWindow();
+      return TitleOf(h);
+    }
+
+    public static bool Activate(IntPtr h) {
+      if (!Exists(h)) return false;
+      if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE
+      bool ok = SetForegroundWindow(h);
+      return ok || GetForegroundWindow() == h;
+    }
+
+    public static bool Move(IntPtr h, int x, int y, int w, int hgt) {
+      return Exists(h) && MoveWindow(h, x, y, w, hgt, true);
+    }
+
+    public static bool Close(IntPtr h) {
+      return Exists(h) && PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+    }
+  }
   #endregion
 
   /// <summary>Q 语言解释器：编译一次，可重复执行；请为每次运行新建实例。</summary>
@@ -937,6 +1010,7 @@ namespace QmModern {
     int callDepth;
     const int MaxCallDepth = 64;
     Random rnd = new Random();
+    readonly List<object> _comObjects = new List<object>();
 
     public int RepeatType = 0;
     public int RepeatNumber = 1;
@@ -947,8 +1021,10 @@ namespace QmModern {
     public static readonly string[] SupportedCommands = new string[] {
       "If/ElseIf/Else/End If", "For…Next", "Do…Loop", "While…Wend", "Select Case", "Sub/Function/Call/Exit",
       "Goto/Rem", "Dim", "UserVar", "Delay", "KeyPress/KeyDown/KeyUp", "SayString", "LeftClick/RightClick/MiddleClick",
-      "MoveTo/MoveR/SaveMousePos/RestoreMousePos", "IfColor 条件判断", "MessageBox/TracePrint", "RunApp", "WaitKey",
-      "InputBox/CreateObject(\"WScript.Shell\")", "GetScreenResolution", "GetClipboard/SetClipboard", "SetSimMode", "EndScript"
+      "MoveTo/MoveR/SaveMousePos/RestoreMousePos", "MouseWheel", "IfColor 条件判断", "MessageBox/TracePrint", "RunApp", "WaitKey",
+      "InputBox/CreateObject(\"WScript.Shell\" 等 COM 对象，支持方法/属性读写)", "GetScreenResolution", "GetClipboard/SetClipboard",
+      "Plugin.Sys.GetDir", "Plugin.File 文件读写(Read/Write/Append/Exists/Delete/MakeDir) 与 FileRead/FileWrite/FileAppend/FileExists/FileDelete/FileMakeDir",
+      "Plugin.Window 窗口操作(Find/Exists/Title/Activate/Move/Close)", "SetSimMode", "EndScript"
     };
 
     public QInterpreter(string code, IScriptHost host) : this(code, host, null) { }
@@ -1002,16 +1078,27 @@ namespace QmModern {
     }
 
     public string Run() {
-      int rounds = 0;
-      while (true) {
-        CheckStop();
-        RunOnce();
-        rounds++;
-        if (MaxRounds > 0 && rounds >= MaxRounds) break;
-        if (RepeatType == 1) continue;
-        if (rounds >= Math.Max(1, RepeatNumber)) break;
+      try {
+        int rounds = 0;
+        while (true) {
+          CheckStop();
+          RunOnce();
+          rounds++;
+          if (MaxRounds > 0 && rounds >= MaxRounds) break;
+          if (RepeatType == 1) continue;
+          if (rounds >= Math.Max(1, RepeatNumber)) break;
+        }
+        return "执行完成";
+      } finally {
+        ReleaseComObjects();
       }
-      return "执行完成";
+    }
+
+    void ReleaseComObjects() {
+      for (int i = _comObjects.Count - 1; i >= 0; i--) {
+        try { if (Marshal.IsComObject(_comObjects[i])) Marshal.FinalReleaseComObject(_comObjects[i]); } catch { }
+      }
+      _comObjects.Clear();
     }
 
     void RunOnce() {
@@ -1086,6 +1173,13 @@ namespace QmModern {
       if (st is AssignSt) {
         AssignSt a = (AssignSt)st;
         SetVar(a.Name, Eval(a.Value));
+        return;
+      }
+      if (st is MemberAssignSt) {
+        MemberAssignSt ma = (MemberAssignSt)st;
+        object obj = Eval(ma.Target);
+        object val = Eval(ma.Value);
+        SetMember(obj, ma.Name, val, ma.Line);
         return;
       }
       if (st is DimSt) {
@@ -1266,6 +1360,8 @@ namespace QmModern {
     void ExecCommand(string name, List<Expr> args, int line) {
       string up = name.ToUpperInvariant();
       if (IsCommandName(up)) { ExecCommandArgs(name, args, line); return; }
+      // 内置函数也允许省略括号的指令式写法（如 MsgBox "hi"、FileWrite "a.txt","x"）
+      if (BuiltinFunctionNames.Contains(up)) { CallBuiltin(up, new CallE { Name = name, Args = args, Line = line }); return; }
       SubDef d;
       if (defs.TryGetValue(name, out d)) {
         // 无括号调用用户子程序：复用 CallUser（参数求值、错误信息与局部作用域语义保持一致）
@@ -1277,7 +1373,7 @@ namespace QmModern {
 
     static readonly HashSet<string> CommandNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
       "Delay","KeyPress","KeyDown","KeyUp","SayString","LeftClick","RightClick","MiddleClick",
-      "MoveTo","MoveR","SaveMousePos","RestoreMousePos","MessageBox","TracePrint","RunApp",
+      "MoveTo","MoveR","SaveMousePos","RestoreMousePos","MouseWheel","MessageBox","TracePrint","RunApp",
       "SetSimMode","SendString","SetClipboard"
     };
 
@@ -1347,6 +1443,20 @@ namespace QmModern {
           host.MouseClick(MouseButtonKind.Middle, count);
           return;
         }
+        case "MOUSEWHEEL": {
+          if (args.Count < 1) throw new QError(line, "MouseWheel 缺少滚动量（正数向上、负数向下，一格通常为 120）");
+          int delta = (int)Math.Round(Num(Eval(args[0])));
+          if (delta == 0) throw new QError(line, "MouseWheel 滚动量不能为 0");
+          int count = args.Count >= 2 ? (int)Num(Eval(args[1])) : 1;
+          if (count < 1) count = 1;
+          if (count > 100) count = 100;
+          for (int i = 0; i < count; i++) {
+            CheckStop();
+            host.MouseWheel(delta);
+            if (count > 1 && i < count - 1) host.Delay(20);
+          }
+          return;
+        }
         case "MOVETO": {
           if (args.Count < 2) throw new QError(line, "MoveTo 需要 x,y");
           host.MouseMoveTo((int)Math.Round(Num(Eval(args[0]))), (int)Math.Round(Num(Eval(args[1]))));
@@ -1400,7 +1510,8 @@ namespace QmModern {
       "LEN","LEFT","RIGHT","MID","INSTR","REPLACE","UCASE","LCASE","TRIM","LTRIM","RTRIM","CSTR","CINT","CLNG","CDBL",
       "INT","FIX","ABS","SQR","SIN","COS","TAN","ATN","EXP","LOG","RND","ROUND","ASC","CHR","STR","VAL",
       "HOUR","MINUTE","SECOND","TIME","DATE","NOW","WAITKEY","INPUTBOX","CREATEOBJECT","RUNAPP","MSGBOX","SLEEP","__IFCOLOR",
-      "GETCLIPBOARD","SETCLIPBOARD"
+      "GETCLIPBOARD","SETCLIPBOARD",
+      "FILEREAD","FILEWRITE","FILEAPPEND","FILEEXISTS","FILEDELETE","FILEMAKEDIR"
     };
 
     object CallBuiltin(string up, CallE ce) {
@@ -1508,13 +1619,21 @@ namespace QmModern {
           try {
             Type t = Type.GetTypeFromProgID(prog);
             if (t == null) throw new QError(ce.Line, "系统未注册 COM 组件: " + prog);
-            return new QGenericCom { Raw = Activator.CreateInstance(t) };
+            object raw = Activator.CreateInstance(t);
+            _comObjects.Add(raw);
+            return new QGenericCom { Raw = raw };
           } catch (QError) { throw; }
           catch (Exception ex) { throw new QError(ce.Line, "CreateObject 失败: " + ex.Message); }
         }
         case "RUNAPP": return ExecRunApp(ce.Args, ce.Line);
         case "GETCLIPBOARD": return host.GetClipboard() ?? "";
         case "SETCLIPBOARD": RequireArgs(ce, 1); host.SetClipboard(ToStr(Eval(a[0]))); return 0.0;
+        case "FILEREAD": RequireArgs(ce, 1); return PluginFileRead(ToStr(Eval(a[0])), ce.Line);
+        case "FILEWRITE": RequireArgs(ce, 2); PluginFileWrite(ToStr(Eval(a[0])), ToStr(Eval(a[1])), ce.Line); return -1.0;
+        case "FILEAPPEND": RequireArgs(ce, 2); PluginFileAppend(ToStr(Eval(a[0])), ToStr(Eval(a[1])), ce.Line); return -1.0;
+        case "FILEEXISTS": RequireArgs(ce, 1); return PluginFileExists(ToStr(Eval(a[0])), ce.Line) ? -1.0 : 0.0;
+        case "FILEDELETE": RequireArgs(ce, 1); PluginFileDelete(ToStr(Eval(a[0])), ce.Line); return -1.0;
+        case "FILEMAKEDIR": RequireArgs(ce, 1); PluginFileMakeDir(ToStr(Eval(a[0])), ce.Line); return -1.0;
         case "__IFCOLOR": {
           RequireArgs(ce, 4);
           int x = (int)Num(Eval(a[0])), y = (int)Num(Eval(a[1]));
@@ -1612,12 +1731,166 @@ namespace QmModern {
     object GetMember(object t, string name, int line) {
       if (t is QPluginRoot) {
         if (name.Equals("Sys", StringComparison.OrdinalIgnoreCase)) return new QPluginSys();
+        if (name.Equals("File", StringComparison.OrdinalIgnoreCase)) return new QPluginFile();
+        if (name.Equals("Window", StringComparison.OrdinalIgnoreCase)) return new QPluginWindow();
         if (name.Equals("Web", StringComparison.OrdinalIgnoreCase)) return new QPluginWeb();
-        throw new QError(line, "不支持的旧版插件: Plugin." + name);
+        throw new QError(line, "不支持的旧版插件: Plugin." + name + "（支持 Sys/File/Window；Web 未移植）");
+      }
+      if (t is QGenericCom) {
+        try {
+          object raw = ((QGenericCom)t).Raw;
+          object r = raw.GetType().InvokeMember(name,
+            BindingFlags.GetProperty | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
+            null, raw, null);
+          return FromComValue(r);
+        } catch (Exception ex) {
+          throw new QError(line, "COM 读取属性 " + name + " 失败: " + ComErrorText(ex));
+        }
       }
       if (t == null) throw new QError(line, "对象为空，无法访问 ." + name);
       throw new QError(line, "对象不支持属性: " + name);
     }
+
+    void SetMember(object t, string name, object value, int line) {
+      if (t is QGenericCom) {
+        try {
+          object raw = ((QGenericCom)t).Raw;
+          raw.GetType().InvokeMember(name,
+            BindingFlags.SetProperty | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
+            null, raw, new object[] { ToComValue(value) });
+          return;
+        } catch (Exception ex) {
+          throw new QError(line, "COM 设置属性 " + name + " 失败: " + ComErrorText(ex));
+        }
+      }
+      if (t == null) throw new QError(line, "对象为空，无法设置 ." + name);
+      throw new QError(line, "对象不支持设置属性: " + name);
+    }
+
+    static object ToComValue(object v) {
+      if (v is QGenericCom) v = ((QGenericCom)v).Raw;
+      if (v == null) return "";
+      if (v is double) {
+        double d = (double)v;
+        if (Math.Abs(d - Math.Round(d)) < 1e-9 && d >= int.MinValue && d <= int.MaxValue) return (int)Math.Round(d);
+        return d;
+      }
+      if (v is bool) return ((bool)v) ? -1 : 0;
+      return v;
+    }
+
+    static string ComErrorText(Exception ex) {
+      Exception e = ex;
+      while (e is TargetInvocationException && e.InnerException != null) e = e.InnerException;
+      return e.Message;
+    }
+
+    static object FromComValue(object v) {
+      if (v == null || v == DBNull.Value) return "";
+      if (v is bool) return ((bool)v) ? -1.0 : 0.0;
+      if (v is int || v is long || v is short || v is byte || v is sbyte || v is ushort || v is uint || v is ulong || v is float || v is decimal) {
+        try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { return v; }
+      }
+      if (v is char) return v.ToString();
+      return v;
+    }
+
+    // ---- Plugin.File / File* 内置文件函数 ----
+    static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
+    string PluginFilePath(string raw, int line) {
+      if (string.IsNullOrWhiteSpace(raw)) throw new QError(line, "文件路径为空");
+      try {
+        string p = raw.Trim();
+        if (!Path.IsPathRooted(p)) {
+          string baseDir = null;
+          try { baseDir = host.GetPluginDir(0); } catch { }
+          if (!string.IsNullOrEmpty(baseDir)) p = Path.Combine(baseDir, p);
+        }
+        return Path.GetFullPath(p);
+      } catch (QError) { throw; }
+      catch (Exception ex) { throw new QError(line, "文件路径无效: " + ex.Message); }
+    }
+
+    /// <summary>读取文本：识别 BOM；无 BOM 时先按严格 UTF-8 解码，失败再按 GBK(936)。</summary>
+    static string ReadTextFileAuto(string full) {
+      byte[] b = File.ReadAllBytes(full);
+      if (b.Length >= 4 && b[0] == 0xFF && b[1] == 0xFE && b[2] == 0x00 && b[3] == 0x00)
+        return new UTF32Encoding(false, true).GetString(b, 4, b.Length - 4);
+      if (b.Length >= 4 && b[0] == 0x00 && b[1] == 0x00 && b[2] == 0xFE && b[3] == 0xFF)
+        return new UTF32Encoding(true, true).GetString(b, 4, b.Length - 4);
+      if (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF)
+        return Utf8NoBom.GetString(b, 3, b.Length - 3);
+      if (b.Length >= 2 && b[0] == 0xFF && b[1] == 0xFE)
+        return Encoding.Unicode.GetString(b, 2, b.Length - 2);
+      if (b.Length >= 2 && b[0] == 0xFE && b[1] == 0xFF)
+        return Encoding.BigEndianUnicode.GetString(b, 2, b.Length - 2);
+      try { return new UTF8Encoding(false, true).GetString(b); }
+      catch (DecoderFallbackException) { return Encoding.GetEncoding(936).GetString(b); }
+    }
+
+    string PluginFileRead(string raw, int line) {
+      string full = PluginFilePath(raw, line);
+      try {
+        if (!File.Exists(full)) throw new QError(line, "文件不存在: " + full);
+        return ReadTextFileAuto(full);
+      } catch (QError) { throw; }
+      catch (Exception ex) { throw new QError(line, "读取文件失败: " + ex.Message); }
+    }
+
+    void PluginFileWrite(string raw, string text, int line) {
+      string full = PluginFilePath(raw, line);
+      try {
+        string dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllText(full, text ?? "", Utf8NoBom);
+      } catch (Exception ex) { throw new QError(line, "写入文件失败: " + ex.Message); }
+    }
+
+    void PluginFileAppend(string raw, string text, int line) {
+      string full = PluginFilePath(raw, line);
+      try {
+        string dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.AppendAllText(full, text ?? "", Utf8NoBom);
+      } catch (Exception ex) { throw new QError(line, "追加文件失败: " + ex.Message); }
+    }
+
+    bool PluginFileExists(string raw, int line) {
+      string full = PluginFilePath(raw, line);
+      return File.Exists(full) || Directory.Exists(full);
+    }
+
+    void PluginFileDelete(string raw, int line) {
+      string full = PluginFilePath(raw, line);
+      try {
+        if (Directory.Exists(full)) {
+          if (Directory.GetFileSystemEntries(full).Length > 0) throw new QError(line, "目录非空，拒绝删除: " + full);
+          Directory.Delete(full);
+        } else if (File.Exists(full)) {
+          File.Delete(full);
+        } else {
+          throw new QError(line, "要删除的文件不存在: " + full);
+        }
+      } catch (QError) { throw; }
+      catch (Exception ex) { throw new QError(line, "删除文件失败: " + ex.Message); }
+    }
+
+    void PluginFileMakeDir(string raw, int line) {
+      string full = PluginFilePath(raw, line);
+      try { Directory.CreateDirectory(full); }
+      catch (Exception ex) { throw new QError(line, "创建目录失败: " + ex.Message); }
+    }
+
+    IntPtr ToHwnd(object v, int line) {
+      double d;
+      if (TryNum(v, out d)) return new IntPtr((long)Math.Round(d));
+      long l;
+      if (long.TryParse(ToStr(v).Trim(), out l)) return new IntPtr(l);
+      throw new QError(line, "窗口句柄无效: " + ToStr(v));
+    }
+
+    static double BoolNum(bool b) { return b ? -1.0 : 0.0; }
 
     object CallMember(object t, string method, object[] args, int line) {
       if (t is QWshShell) {
@@ -1658,7 +1931,69 @@ namespace QmModern {
           int n = args.Length > 0 ? (int)Num(args[0]) : 0;
           return host.GetPluginDir(n);
         }
-        throw new QError(line, "Plugin.Sys 未支持的方法: " + method);
+        throw new QError(line, "Plugin.Sys 未支持的方法: " + method + "（支持 GetDir）");
+      }
+      if (t is QPluginFile) {
+        string m = method.ToUpperInvariant();
+        switch (m) {
+          case "READ":
+            if (args.Length < 1) throw new QError(line, "Plugin.File.Read 缺少路径");
+            return PluginFileRead(ToStr(args[0]), line);
+          case "WRITE":
+            if (args.Length < 2) throw new QError(line, "Plugin.File.Write 需要 路径, 文本");
+            PluginFileWrite(ToStr(args[0]), ToStr(args[1]), line);
+            return -1.0;
+          case "APPEND":
+            if (args.Length < 2) throw new QError(line, "Plugin.File.Append 需要 路径, 文本");
+            PluginFileAppend(ToStr(args[0]), ToStr(args[1]), line);
+            return -1.0;
+          case "EXISTS":
+            if (args.Length < 1) throw new QError(line, "Plugin.File.Exists 缺少路径");
+            return BoolNum(PluginFileExists(ToStr(args[0]), line));
+          case "DELETE":
+            if (args.Length < 1) throw new QError(line, "Plugin.File.Delete 缺少路径");
+            PluginFileDelete(ToStr(args[0]), line);
+            return -1.0;
+          case "MAKEDIR":
+            if (args.Length < 1) throw new QError(line, "Plugin.File.MakeDir 缺少路径");
+            PluginFileMakeDir(ToStr(args[0]), line);
+            return -1.0;
+          default:
+            throw new QError(line, "Plugin.File 未支持的方法: " + method + "（支持 Read/Write/Append/Exists/Delete/MakeDir）");
+        }
+      }
+      if (t is QPluginWindow) {
+        string m = method.ToUpperInvariant();
+        switch (m) {
+          case "FIND": {
+            string title = args.Length > 0 ? ToStr(args[0]) : "";
+            return (double)QPluginWindowApi.Find(title).ToInt64();
+          }
+          case "EXISTS": case "ISWINDOW": {
+            if (args.Length < 1) throw new QError(line, "Plugin.Window." + method + " 缺少窗口句柄");
+            return BoolNum(QPluginWindowApi.Exists(ToHwnd(args[0], line)));
+          }
+          case "TITLE": {
+            IntPtr h = args.Length > 0 ? ToHwnd(args[0], line) : IntPtr.Zero;
+            return QPluginWindowApi.Title(h);
+          }
+          case "ACTIVATE": {
+            if (args.Length < 1) throw new QError(line, "Plugin.Window.Activate 缺少窗口句柄");
+            return BoolNum(QPluginWindowApi.Activate(ToHwnd(args[0], line)));
+          }
+          case "MOVE": {
+            if (args.Length < 5) throw new QError(line, "Plugin.Window.Move 需要 句柄, x, y, 宽, 高");
+            return BoolNum(QPluginWindowApi.Move(ToHwnd(args[0], line),
+              (int)Math.Round(Num(args[1])), (int)Math.Round(Num(args[2])),
+              (int)Math.Round(Num(args[3])), (int)Math.Round(Num(args[4]))));
+          }
+          case "CLOSE": {
+            if (args.Length < 1) throw new QError(line, "Plugin.Window.Close 缺少窗口句柄");
+            return BoolNum(QPluginWindowApi.Close(ToHwnd(args[0], line)));
+          }
+          default:
+            throw new QError(line, "Plugin.Window 未支持的方法: " + method + "（支持 Find/Exists/Title/Activate/Move/Close）");
+        }
       }
       if (t is QPluginWeb) {
         throw new QError(line, "旧版网页插件 Plugin.Web（WQM 浏览器）未移植，无法运行该网页宏脚本");
@@ -1666,11 +2001,14 @@ namespace QmModern {
       if (t is QGenericCom) {
         try {
           object raw = ((QGenericCom)t).Raw;
-          return raw.GetType().InvokeMember(method,
+          object[] cargs = new object[args.Length];
+          for (int i = 0; i < args.Length; i++) cargs[i] = ToComValue(args[i]);
+          object r = raw.GetType().InvokeMember(method,
             BindingFlags.InvokeMethod | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
-            null, raw, args);
+            null, raw, cargs);
+          return FromComValue(r);
         } catch (Exception ex) {
-          throw new QError(line, "COM 调用 " + method + " 失败: " + ex.Message);
+          throw new QError(line, "COM 调用 " + method + " 失败: " + ComErrorText(ex));
         }
       }
       throw new QError(line, "对象不支持方法: " + method);

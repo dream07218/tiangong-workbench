@@ -872,7 +872,9 @@ namespace QmModern {
       Dictionary<string, object> vars = QInterpreter.VarsFromDoc(_doc);
       _lastResultSig = "";
       if (_win != null) {
-        if (!_win.StartScriptChecked(_name, code, _doc.RepeatType, _doc.RepeatNumber, _win.ScriptDir, StopKeyName(), vars)) {
+        string runDir = Path.GetDirectoryName(_path);
+        if (string.IsNullOrEmpty(runDir)) runDir = _win.ScriptDir;
+        if (!_win.StartScriptChecked(_name, code, _doc.RepeatType, _doc.RepeatNumber, runDir, StopKeyName(), vars)) {
           SetStatus("已取消运行（风险指令确认未通过）", Theme.Text2);
           UpdateRunButton();
           return;

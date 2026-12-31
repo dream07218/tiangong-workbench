@@ -1072,6 +1072,217 @@ namespace QmModern {
         Check("界面定制色号：自动流金默认色（深/浅两套）保持自动适配，自定义色不变", ok, "auto=" + ok);
       } catch (Exception ex) { Check("界面定制自动色号判断", false, ex.ToString()); }
 
+      // 18.20 取色器快照失败提示
+      try
+      {
+        string okHint = ScreenPickerWindow.HintText(true);
+        string failHint = ScreenPickerWindow.HintText(false);
+        bool ok = okHint.IndexOf("快照不可用", StringComparison.Ordinal) < 0
+          && failHint.IndexOf("快照不可用", StringComparison.Ordinal) >= 0
+          && failHint.IndexOf("偏暗", StringComparison.Ordinal) >= 0;
+        Check("取色器：快照不可用文案提示遮罩下可能偏暗，正常快照不提示", ok, "fail=" + failHint);
+      } catch (Exception ex) { Check("取色器快照失败提示", false, ex.ToString()); }
+
+      // 18.21 脚本停止有界等待
+      try
+      {
+        Engine.StartScript("__selftest_stopwait__", "Do\nDelay 400\nLoop", 1, 1, _dir, "F12");
+        Thread.Sleep(150);
+        Stopwatch sw = Stopwatch.StartNew();
+        Engine.StopAndWaitForScript(1500);
+        sw.Stop();
+        Thread.Sleep(40);
+        bool ok = Engine.ActiveId != "qscript" && sw.ElapsedMilliseconds < 1400 && Engine.LastScriptResult == "已手动停止";
+        Check("脚本停止：StopAndWaitForScript 有界等待脚本退出并得到手动停止结果", ok,
+          "ms=" + sw.ElapsedMilliseconds + " result=" + Engine.LastScriptResult + " id=" + (Engine.ActiveId ?? "null"));
+      } catch (Exception ex) { Check("脚本停止有界等待", false, ex.ToString()); }
+
+      // 18.22 SplitCommandLine 相对路径解析与空引号
+      try
+      {
+        string sdir = Path.Combine(Path.GetTempPath(), "tg_split_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(sdir);
+        string tool = Path.Combine(sdir, "my tool.cmd");
+        File.WriteAllText(tool, "@echo off\r\n");
+        string fRel, aRel;
+        Win32ScriptHost.SplitCommandLine("\"my tool.cmd\" /x", sdir, out fRel, out aRel);
+        bool relOk = string.Equals(fRel, tool, StringComparison.OrdinalIgnoreCase) && aRel == "/x";
+        string fAbs, aAbs;
+        Win32ScriptHost.SplitCommandLine("\"" + tool + "\" --n", sdir, out fAbs, out aAbs);
+        bool absOk = string.Equals(fAbs, tool, StringComparison.OrdinalIgnoreCase) && aAbs == "--n";
+        bool emptyQuote = false;
+        try { string fa, aa; Win32ScriptHost.SplitCommandLine("\"\"", out fa, out aa); }
+        catch (ArgumentException ex) { emptyQuote = ex.Message.IndexOf("路径为空", StringComparison.Ordinal) >= 0; }
+        Check("SplitCommandLine：带引号的相对命令按脚本目录解析，空引号明确报错", relOk && absOk && emptyQuote,
+          "rel=" + fRel + " " + aRel + " abs=" + absOk + " empty=" + emptyQuote);
+      } catch (Exception ex) { Check("SplitCommandLine 相对路径与空引号", false, ex.ToString()); }
+
+      // 18.23 MouseWheel 命令
+      try
+      {
+        MockScriptHost mh = new MockScriptHost();
+        string rc = RunCode("MouseWheel 120\nMouseWheel -240, 2\n", mh, 100, 1);
+        string acts = JoinActs(mh, 20);
+        bool ok = rc == "OK" && acts == "Wheel:120 ; Wheel:-240 ; Delay:20 ; Wheel:-240";
+        MockScriptHost mh0 = new MockScriptHost();
+        string rc0 = RunCode("MouseWheel 0\n", mh0, 100, 1);
+        bool zeroErr = rc0.StartsWith("ERR:1:", StringComparison.Ordinal) && rc0.IndexOf("滚动量不能为 0", StringComparison.Ordinal) >= 0;
+        Check("MouseWheel 命令：正负滚动量/重复次数执行，0 滚动量报错", ok && zeroErr,
+          "rc=" + rc + " acts=" + acts + " zero=" + rc0);
+      } catch (Exception ex) { Check("MouseWheel 命令", false, ex.ToString()); }
+
+      // 18.24 宏录制中键与滚轮
+      try
+      {
+        MacroSession ms = new MacroSession();
+        ms.MiddleClick(10, 20);
+        ms.Wheel(120);
+        ms.Wheel(-240);
+        ms.Wheel(0);
+        string joined = string.Join(" / ", ms.Lines.ToArray());
+        bool ok = joined.IndexOf("MoveTo 10, 20", StringComparison.Ordinal) >= 0
+          && joined.IndexOf("MiddleClick 1", StringComparison.Ordinal) >= 0
+          && joined.IndexOf("MouseWheel 120", StringComparison.Ordinal) >= 0
+          && joined.IndexOf("MouseWheel -240", StringComparison.Ordinal) >= 0
+          && joined.IndexOf("MouseWheel 0", StringComparison.Ordinal) < 0
+          && ms.ActionCount == 3;
+        Check("宏录制：中键生成 MoveTo+MiddleClick，滚轮生成 MouseWheel 并忽略 0", ok, "lines=" + joined);
+      } catch (Exception ex) { Check("宏录制中键与滚轮", false, ex.ToString()); }
+
+      // 18.25 Plugin.File / File* 文件函数与编码
+      try
+      {
+        string fdir = Path.Combine(Path.GetTempPath(), "tg_qfile_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(fdir);
+        MockScriptHost fh = new MockScriptHost();
+        fh.MockDir = fdir;
+        string fcode = "r = Plugin.File.Write(\"sub\\a.txt\", \"第一行\" & Chr(10) & \"第二行\")\n"
+          + "t1 = Plugin.File.Read(\"sub\\a.txt\")\n"
+          + "e1 = Plugin.File.Exists(\"sub\\a.txt\")\n"
+          + "Plugin.File.Append \"sub\\a.txt\", \"!\"\n"
+          + "t2 = Plugin.File.Read(\"sub\\a.txt\")\n"
+          + "Plugin.File.Delete \"sub\\a.txt\"\n"
+          + "e2 = Plugin.File.Exists(\"sub\\a.txt\")\n"
+          + "FileMakeDir \"sub2\"\n"
+          + "FileWrite \"sub2\\b.txt\", \"B\"\n"
+          + "FileAppend \"sub2\\b.txt\", \"C\"\n"
+          + "t3 = FileRead(\"sub2\\b.txt\")\n"
+          + "e3 = FileExists(\"sub2\\b.txt\")\n"
+          + "TracePrint r & \"|\" & e1 & \"|\" & t2 & \"|\" & e2 & \"|\" & t3 & \"|\" & e3\n"
+          + "FileDelete \"sub2\\b.txt\"\n"
+          + "TracePrint FileExists(\"sub2\\b.txt\")\n";
+        string frc = RunCode(fcode, fh, 500, 1);
+        string facts = JoinActs(fh, 20);
+        bool fileOk = frc == "OK" && facts.IndexOf("Trace:-1|-1|第一行\n第二行!|0|BC|-1", StringComparison.Ordinal) >= 0
+          && facts.IndexOf("Trace:0", StringComparison.Ordinal) >= 0
+          && !File.Exists(Path.Combine(fdir, "sub\\a.txt")) && Directory.Exists(Path.Combine(fdir, "sub2"));
+
+        File.WriteAllBytes(Path.Combine(fdir, "gbk.txt"), Encoding.GetEncoding(936).GetBytes("中文GBK内容"));
+        byte[] bomText = new byte[] { 0xEF, 0xBB, 0xBF, 0x42, 0x4F, 0x4D, 0xE6, 0x96, 0x87, 0xE6, 0x9C, 0xAC };
+        File.WriteAllBytes(Path.Combine(fdir, "utf8bom.txt"), bomText);
+        MockScriptHost eh = new MockScriptHost();
+        eh.MockDir = fdir;
+        string encCode = "a = FileRead(\"gbk.txt\")\nb = FileRead(\"utf8bom.txt\")\n"
+          + "FileWrite \"utf8out.txt\", \"写入UTF8\"\nTracePrint a & \"|\" & b\n";
+        string erc = RunCode(encCode, eh, 200, 1);
+        string eacts = JoinActs(eh, 10);
+        byte[] outBytes = File.Exists(Path.Combine(fdir, "utf8out.txt")) ? File.ReadAllBytes(Path.Combine(fdir, "utf8out.txt")) : new byte[0];
+        byte[] wantBytes = new UTF8Encoding(false).GetBytes("写入UTF8");
+        bool encOk = erc == "OK" && eacts.IndexOf("Trace:中文GBK内容|BOM文本", StringComparison.Ordinal) >= 0 && BytesEqual(outBytes, wantBytes);
+
+        string webRc = RunCode("x = Plugin.Web.Something()\n", fh, 50, 1);
+        bool webErr = webRc.IndexOf("未移植", StringComparison.Ordinal) >= 0;
+        Check("Plugin.File/File*：读写追加存在删除建目录、相对路径按脚本目录、GBK/UTF-8 BOM 自动识别、Web 仍明确拒绝",
+          fileOk && encOk && webErr, "file=" + fileOk + " enc=" + encOk + " web=" + webErr + " rc=" + frc + " facts=" + facts.Replace("\n", "\\n"));
+      } catch (Exception ex) { Check("Plugin.File 文件函数", false, ex.ToString()); }
+
+      // 18.26 Plugin.Window 安全路径
+      try
+      {
+        MockScriptHost wh = new MockScriptHost();
+        string wcode = "h = Plugin.Window.Find(\"天工工作台_不存在窗口_测试_9f3a\")\n"
+          + "ex = Plugin.Window.Exists(h)\n"
+          + "ac = Plugin.Window.Activate(h)\n"
+          + "mv = Plugin.Window.Move(h, 0, 0, 100, 100)\n"
+          + "cl = Plugin.Window.Close(h)\n"
+          + "fg = Plugin.Window.Find(\"\")\n"
+          + "ft = Plugin.Window.Title(fg)\n"
+          + "fl = Len(ft)\n"
+          + "TracePrint h & \"|\" & ex & \"|\" & ac & \"|\" & mv & \"|\" & cl & \"|\" & (fl >= 0)\n";
+        string wrc = RunCode(wcode, wh, 200, 1);
+        string wacts = JoinActs(wh, 10);
+        bool ok = wrc == "OK" && wacts.IndexOf("Trace:0|0|0|0|0|-1", StringComparison.Ordinal) >= 0;
+        Check("Plugin.Window：不存在的标题返回 0，0 句柄操作安全返回且不抛错", ok, "rc=" + wrc + " acts=" + wacts);
+      } catch (Exception ex) { Check("Plugin.Window 安全路径", false, ex.ToString()); }
+
+      // 18.27 COM 属性读取/写入与释放
+      try
+      {
+        MockScriptHost ch = new MockScriptHost();
+        string ccode = "Set d = CreateObject(\"Scripting.Dictionary\")\n"
+          + "m0 = d.CompareMode\n"
+          + "d.CompareMode = 1\n"
+          + "m1 = d.CompareMode\n"
+          + "d.Add \"a\", 1\n"
+          + "d.Add \"b\", 2\n"
+          + "c0 = d.Count\n"
+          + "c1 = d.Count\n"
+          + "d.Remove \"a\"\n"
+          + "c2 = d.Count\n"
+          + "TracePrint c0 & \"|\" & m0 & \"|\" & m1 & \"|\" & c1 & \"|\" & c2\n";
+        string crc = RunCode(ccode, ch, 200, 1);
+        string cacts = JoinActs(ch, 10);
+        bool ok = crc == "OK" && cacts.IndexOf("Trace:2|0|1|2|1", StringComparison.Ordinal) >= 0;
+        Check("COM 对象：方法调用 + 属性读取 + 属性赋值（Scripting.Dictionary）并正常释放", ok, "rc=" + crc + " acts=" + cacts);
+      } catch (Exception ex) { Check("COM 属性读写", false, ex.ToString()); }
+
+      // 18.28 全用户内置脚本播种：官方更新覆盖未改动文件、用户修改不覆盖、map 跟踪
+      try
+      {
+        string sroot = Path.Combine(Path.GetTempPath(), "tg_seed_" + Guid.NewGuid().ToString("N"));
+        string ssrc = Path.Combine(sroot, "src");
+        string sdst = Path.Combine(sroot, "dst");
+        Directory.CreateDirectory(ssrc);
+        File.WriteAllText(Path.Combine(ssrc, "a.Q"), "v1", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(ssrc, "b.Q"), "v1", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(ssrc, "c.Q"), "v1", new UTF8Encoding(false));
+        MethodInfo seedMi = typeof(MainWindow).GetMethod("SeedScripts", BindingFlags.NonPublic | BindingFlags.Static);
+        seedMi.Invoke(null, new object[] { ssrc, sdst });
+        string mapPath = Path.Combine(sdst, ".tg-seeded.tsv");
+        bool first = File.ReadAllText(Path.Combine(sdst, "a.Q")) == "v1" && File.ReadAllText(Path.Combine(sdst, "b.Q")) == "v1"
+          && File.ReadAllText(Path.Combine(sdst, "c.Q")) == "v1" && File.Exists(mapPath);
+
+        File.WriteAllText(Path.Combine(ssrc, "a.Q"), "v2", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(ssrc, "d.Q"), "new", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(sdst, "b.Q"), "user-edit", new UTF8Encoding(false));
+        seedMi.Invoke(null, new object[] { ssrc, sdst });
+        bool second = File.ReadAllText(Path.Combine(sdst, "a.Q")) == "v2" && File.ReadAllText(Path.Combine(sdst, "b.Q")) == "user-edit"
+          && File.ReadAllText(Path.Combine(sdst, "d.Q")) == "new";
+
+        File.WriteAllText(Path.Combine(ssrc, "a.Q"), "v3", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(sdst, "a.Q"), "user-edit-a", new UTF8Encoding(false));
+        seedMi.Invoke(null, new object[] { ssrc, sdst });
+        string mapText = File.ReadAllText(mapPath);
+        bool third = File.ReadAllText(Path.Combine(sdst, "a.Q")) == "user-edit-a"
+          && mapText.IndexOf("a.Q\t", StringComparison.Ordinal) < 0
+          && mapText.IndexOf("b.Q\t", StringComparison.Ordinal) < 0
+          && mapText.IndexOf("c.Q\t", StringComparison.Ordinal) >= 0;
+        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制", first && second && third,
+          "first=" + first + " second=" + second + " third=" + third);
+      } catch (Exception ex) { Check("内置脚本播种更新", false, ex.ToString()); }
+
+      // 18.29 脚本风险确认覆盖新指令
+      try
+      {
+        string r1 = MainWindow.DescribeScriptRisks("Plugin.File.Write \"a.txt\", \"x\"");
+        string r2 = MainWindow.DescribeScriptRisks("Plugin.Window.Close 0");
+        string r3 = MainWindow.DescribeScriptRisks("TracePrint 1");
+        bool ok = r1 != null && r1.IndexOf("Plugin.File", StringComparison.Ordinal) >= 0
+          && r2 != null && r2.IndexOf("Plugin.Window", StringComparison.Ordinal) >= 0 && r3 == null;
+        Check("脚本风险提示：Plugin.File 与 Plugin.Window 触发运行前确认，普通脚本不提示", ok,
+          "file=" + (r1 != null) + " win=" + (r2 != null) + " plain=" + (r3 == null));
+      } catch (Exception ex) { Check("脚本风险提示扩展", false, ex.ToString()); }
+
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);
       try { File.WriteAllText(outPath, _r.ToString(), new UTF8Encoding(false)); } catch { }

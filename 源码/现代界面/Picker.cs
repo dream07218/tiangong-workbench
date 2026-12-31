@@ -193,6 +193,12 @@ namespace QmModern {
 
     static Color AccentColor { get { return Theme.Emphasis.Color; } }
 
+    /// <summary>顶部提示条文案；全屏快照不可用时明确警告遮罩仍会轻微压暗取色结果。</summary>
+    public static string HintText(bool snapshotOk) {
+      if (!snapshotOk) return "　快照不可用，遮罩下取色可能偏暗　·　左键复制坐标 x, y　·　右键复制颜色 #RRGGBB　·　Esc 取消";
+      return "　左键复制坐标 x, y　·　右键复制颜色 #RRGGBB　·　Esc 取消";
+    }
+
     public ScreenPickerWindow(Func<bool> stop) : this(stop, null) { }
 
     public ScreenPickerWindow(Func<bool> stop, ScreenSnapshot snapshot) {
@@ -212,8 +218,10 @@ namespace QmModern {
       Cursor = Cursors.Cross;
       FontFamily = new FontFamily(Ui.UiFont);
 
+      bool snapshotOk = _snapshot != null;
       _canvas = new Canvas();
-      _canvas.Background = new SolidColorBrush(Color.FromArgb(0x3A, 0, 0, 0));
+      // 快照不可用时降低遮罩不透明度，减轻回退屏幕取样被遮罩压暗的程度，并在顶部明确提示
+      _canvas.Background = new SolidColorBrush(Color.FromArgb(snapshotOk ? (byte)0x3A : (byte)0x18, 0, 0, 0));
       _canvas.ClipToBounds = true;
       Content = _canvas;
 
@@ -230,7 +238,9 @@ namespace QmModern {
       _hint.IsHitTestVisible = false;
       StackPanel hs = new StackPanel(); hs.Orientation = Orientation.Horizontal;
       TextBlock h1 = new TextBlock(); h1.Text = "屏幕取色器"; h1.FontFamily = new FontFamily(Ui.DisplayFont); h1.FontSize = 15; h1.FontWeight = FontWeights.Bold; h1.Foreground = Theme.Text1; h1.VerticalAlignment = VerticalAlignment.Center;
-      TextBlock h2 = new TextBlock(); h2.Text = "　左键复制坐标 x, y　·　右键复制颜色 #RRGGBB　·　Esc 取消"; h2.FontSize = 12; h2.Foreground = Theme.Text2; h2.VerticalAlignment = VerticalAlignment.Center;
+      TextBlock h2 = new TextBlock(); h2.Text = HintText(snapshotOk); h2.FontSize = 12; h2.Foreground = snapshotOk ? Theme.Text2 : Theme.Warn; h2.VerticalAlignment = VerticalAlignment.Center;
+      if (!snapshotOk) h2.FontWeight = FontWeights.SemiBold;
+      if (!snapshotOk) _hint.BorderBrush = Theme.Warn;
       hs.Children.Add(h1); hs.Children.Add(h2);
       _hint.Child = hs;
       _canvas.Children.Add(_hint);
