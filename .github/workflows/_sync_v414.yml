@@ -22,6 +22,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           $zip = Join-Path $env:RUNNER_TEMP 'tg-sync-v4.1.4.zip'
           Invoke-WebRequest -Uri 'https://aka.doubaocdn.com/s/pSRvVEV7KT' -OutFile $zip -UseBasicParsing
           $h = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -29,13 +30,17 @@ jobs:
           $ext = Join-Path $env:RUNNER_TEMP 'tg-sync-extract'
           if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }
           python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $zip $ext
+          if ($LASTEXITCODE -ne 0) { throw 'unzip failed' }
           python -c "import shutil,sys; shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)" $ext $PWD
+          if ($LASTEXITCODE -ne 0) { throw 'overlay failed' }
           Write-Host 'snapshot overlay complete'
       - name: Deterministic rebuild and verify committed main app
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           ./源码/现代界面/build-app.ps1
+          if ($LASTEXITCODE -ne 0) { throw "build-app failed rc=$LASTEXITCODE" }
           $h = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "rebuilt main sha=$h"
           if ($h -ne '414554bd7248c456e00cf3bd10ab78d8c5bdc2b1eaf46b0cbc247f9b2bbc0c76') { throw 'main exe deterministic hash mismatch' }
@@ -43,9 +48,22 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
+          if ($LASTEXITCODE -ne 0) { throw "git add failed rc=$LASTEXITCODE" }
+          Write-Host '--- staged ---'
           git status --short
+          git diff --cached --stat | Select-Object -Last 30
           git commit -m 'release: sync v4.1.4 source, installer and docs'
-          git push origin HEAD:main
+          $rc = $LASTEXITCODE
+          Write-Host "git commit rc=$rc"
+          if ($rc -ne 0) { throw "git commit failed rc=$rc" }
+          git show --stat --oneline HEAD | Select-Object -First 15
+          Write-Host '--- pushing ---'
+          git push --porcelain origin HEAD:main
+          $prc = $LASTEXITCODE
+          Write-Host "git push rc=$prc"
+          if ($prc -ne 0) { throw "git push failed rc=$prc" }
+          Write-Host 'push complete'
