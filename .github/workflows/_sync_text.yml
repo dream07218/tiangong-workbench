@@ -18,42 +18,58 @@ jobs:
       - name: Sync v4.1.1 text files from snapshot
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
-          & curl.exe -fL --retry 3 --max-time 180 -A $ua -e 'https://qu.ax/' -o snap.zip 'https://qu.ax/x/wZ8fN.zip'
-          if ($LASTEXITCODE -ne 0) { throw "curl failed: $LASTEXITCODE" }
-          $sha = (Get-FileHash snap.zip -Algorithm SHA256).Hash.ToLower()
-          if ($sha -ne 'bdbe3cd981861cda294c369d7ba8a3c9af1bb1ed92623b1f35457cdb2f6505c7') { throw "snapshot hash mismatch: $sha" }
-          $tmp = Join-Path $env:RUNNER_TEMP 'tg_snap_text'
-          if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-          Expand-Archive -LiteralPath snap.zip -DestinationPath $tmp -Force
-          Remove-Item -LiteralPath snap.zip -Force
-          if (-not (Test-Path -LiteralPath (Join-Path $tmp 'VERSION'))) { throw 'VERSION missing in snapshot' }
-          foreach ($entry in Get-ChildItem -LiteralPath $tmp -Force) {
-            if ($entry.Name -eq '.github' -or $entry.Name -eq '天工工作台.exe') { continue }
-            $dest = Join-Path $PWD $entry.Name
-            if ($entry.PSIsContainer) {
-              if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-              Copy-Item -LiteralPath $entry.FullName -Destination $dest -Recurse -Force
-            } else {
-              Copy-Item -LiteralPath $entry.FullName -Destination $dest -Force
+          $ErrorActionPreference = 'Continue'
+          $log = New-Object System.Collections.Generic.List[string]
+          function L($m) { $log.Add([string]$m) }
+          try {
+            $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
+            & curl.exe -fL --retry 3 --max-time 180 -A $ua -e 'https://qu.ax/' -o snap.zip 'https://qu.ax/x/wZ8fN.zip'
+            L "curl exit=$LASTEXITCODE"
+            $sha = (Get-FileHash snap.zip -Algorithm SHA256).Hash.ToLower()
+            L "sha=$sha"
+            if ($sha -ne 'bdbe3cd981861cda294c369d7ba8a3c9af1bb1ed92623b1f35457cdb2f6505c7') { throw "snapshot hash mismatch: $sha" }
+            $tmp = Join-Path $env:RUNNER_TEMP 'tg_snap_text'
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+            Expand-Archive -LiteralPath snap.zip -DestinationPath $tmp -Force
+            Remove-Item -LiteralPath snap.zip -Force
+            L "entries: $((Get-ChildItem -LiteralPath $tmp -Force | Select-Object -ExpandProperty Name) -join ', ')"
+            foreach ($entry in Get-ChildItem -LiteralPath $tmp -Force) {
+              if ($entry.Name -eq '.github' -or $entry.Name -eq '天工工作台.exe') { continue }
+              $dest = Join-Path $PWD $entry.Name
+              if ($entry.PSIsContainer) {
+                if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+                Copy-Item -LiteralPath $entry.FullName -Destination $dest -Recurse -Force
+              } else {
+                Copy-Item -LiteralPath $entry.FullName -Destination $dest -Force
+              }
             }
+            foreach ($stale in @(
+              '脚本库\按键精灵脚本界面演示.Q',
+              '脚本库\按键精灵自我介绍.Q',
+              '脚本库\网页\1.17新功能：获取指定元素位置坐标.Q',
+              '脚本库\网页\WQM-一键百度搜索按键精灵.Q'
+            )) {
+              if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
+            }
+            git config core.autocrlf false
+            git config core.quotepath false
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            $st = @(& git status --short 2>&1)
+            L "status lines=$($st.Count)"
+            L ($st | Select-Object -First 20)
+            & git add -A 2>&1 | ForEach-Object { L $_ }
+            L "add exit=$LASTEXITCODE"
+            & git commit -m 'chore: 同步 v4.1.1 源码、文档、脚本、发布说明与许可声明' 2>&1 | ForEach-Object { L $_ }
+            $commitExit = $LASTEXITCODE
+            L "commit exit=$commitExit"
+            if ($commitExit -eq 0) {
+              & git push origin HEAD:main 2>&1 | ForEach-Object { L $_ }
+              L "push exit=$LASTEXITCODE"
+            }
+          } catch {
+            L "EXCEPTION: $($_ | Out-String)"
           }
-          foreach ($stale in @(
-            '脚本库\按键精灵脚本界面演示.Q',
-            '脚本库\按键精灵自我介绍.Q',
-            '脚本库\网页\1.17新功能：获取指定元素位置坐标.Q',
-            '脚本库\网页\WQM-一键百度搜索按键精灵.Q'
-          )) {
-            if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
-          }
-          git config core.autocrlf false
-          git config core.quotepath false
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A
-          git status --short
-          git commit -m 'chore: 同步 v4.1.1 源码、文档、脚本、发布说明与许可声明'
-          if ($LASTEXITCODE -ne 0) { throw "commit failed: $LASTEXITCODE" }
-          git push origin HEAD:main
-          if ($LASTEXITCODE -ne 0) { throw "push failed: $LASTEXITCODE" }
+          $log | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $log | ForEach-Object { Write-Host $_ }
+          if ($log -match 'push exit=0') { exit 0 } else { exit 1 }
