@@ -273,8 +273,8 @@ namespace QmModern {
       return map;
     }
 
-    static Dictionary<string, string> ReadLegacyHashes(string src) {
-      Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    static Dictionary<string, HashSet<string>> ReadLegacyHashes(string src) {
+      Dictionary<string, HashSet<string>> map = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
       try {
         string p = Path.Combine(src, LegacyHashesFile);
         if (!File.Exists(p)) return map;
@@ -282,9 +282,17 @@ namespace QmModern {
           string line = raw ?? "";
           int tab = line.IndexOf('\t');
           if (tab <= 0 || tab >= line.Length - 1) continue;
-          string rel = line.Substring(0, tab).Replace('\\', '/').TrimStart('/');
+          string rel = line.Substring(0, tab).Replace('\\', '/').Trim().TrimStart('/');
           string hash = line.Substring(tab + 1).Trim().ToLowerInvariant();
-          if (rel.Length > 0 && hash.Length == 64) map[rel] = hash;
+          if (rel.Length == 0 || hash.Length != 64) continue;
+          bool validRel = true;
+          foreach (string part in rel.Split('/')) {
+            if (part.Length == 0 || part == "." || part == ".." || part.IndexOf(':') >= 0) { validRel = false; break; }
+          }
+          if (!validRel) continue;
+          HashSet<string> set;
+          if (!map.TryGetValue(rel, out set)) { set = new HashSet<string>(StringComparer.OrdinalIgnoreCase); map[rel] = set; }
+          set.Add(hash);
         }
       } catch { }
       return map;
@@ -349,10 +357,10 @@ namespace QmModern {
     /// 全用户/回退脚本库播种内置脚本：
     /// 目标不存在→复制并记录 SHA256；目标与模板一致→刷新记录；
     /// 目标仍是上次播种的原样内容（记录哈希等于当前目标哈希）而模板已更新→覆盖更新；
-    /// 首次从无 .tg-seeded.tsv 的旧版升级时，若目标哈希命中安装器放入的 .tg-legacy-hashes.tsv 旧模板哈希，
-    /// 也视为“旧版官方副本”自动更新并纳入跟踪；其余情况（用户改过或来源不明）→保留用户文件并移除记录。
+    /// 首次从无 .tg-seeded.tsv 的旧版升级时，若目标哈希命中安装器放入的 .tg-legacy-hashes.tsv 中任意一个历史模板哈希
+    /// （同一脚本可累积多个历史版本哈希），也视为“旧版官方副本”自动更新并纳入跟踪；其余情况（用户改过或来源不明）→保留用户文件并移除记录。
     /// </summary>
-    static void SeedScriptsCore(string src, string dst, string relBase, HashSet<string> deleted, Dictionary<string, string> seedMap, Dictionary<string, string> legacyHashes) {
+    static void SeedScriptsCore(string src, string dst, string relBase, HashSet<string> deleted, Dictionary<string, string> seedMap, Dictionary<string, HashSet<string>> legacyHashes) {
       if (!Directory.Exists(src)) return;
       Directory.CreateDirectory(dst);
       foreach (string file in Directory.GetFiles(src)) {
@@ -368,9 +376,9 @@ namespace QmModern {
             if (string.Equals(srcHash, dstHash, StringComparison.OrdinalIgnoreCase)) { seedMap[rel] = srcHash; continue; }
             string seededHash;
             bool seeded = seedMap.TryGetValue(rel, out seededHash) && string.Equals(seededHash, dstHash, StringComparison.OrdinalIgnoreCase);
-            string legacyHash;
-            bool legacySeeded = !seeded && legacyHashes != null && legacyHashes.TryGetValue(rel, out legacyHash)
-              && string.Equals(legacyHash, dstHash, StringComparison.OrdinalIgnoreCase);
+            HashSet<string> legacySet;
+            bool legacySeeded = !seeded && legacyHashes != null && legacyHashes.TryGetValue(rel, out legacySet)
+              && legacySet != null && legacySet.Contains(dstHash);
             if (seeded || legacySeeded) {
               File.SetAttributes(target, FileAttributes.Normal);
               File.Copy(file, target, true);

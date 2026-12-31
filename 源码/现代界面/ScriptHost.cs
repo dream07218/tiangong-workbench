@@ -131,7 +131,7 @@ namespace QmModern {
     public void KeyDown(int vk) {
       INPUT[] a = new INPUT[] { MakeKey(vk, false) };
       int err;
-      if (!Native.SendAll(a, out err)) Native.ThrowInputError("按键按下", err);
+      Native.EnsureAllOrRelease("按键按下", a, out err);
       lock (HeldKeysGate) {
         if (_heldKeys.Add(vk)) {
           int c;
@@ -143,7 +143,7 @@ namespace QmModern {
     public void KeyUp(int vk) {
       INPUT[] a = new INPUT[] { MakeKey(vk, true) };
       int err;
-      if (!Native.SendAll(a, out err)) Native.ThrowInputError("按键抬起", err);
+      Native.EnsureAllOrRelease("按键抬起", a, out err);
       lock (HeldKeysGate) {
         if (_heldKeys.Remove(vk)) {
           int c;
@@ -205,7 +205,7 @@ namespace QmModern {
         a[0].type = 1; a[0].U.ki.wScan = text[i]; a[0].U.ki.dwFlags = 4; // KEYEVENTF_UNICODE
         a[1] = a[0]; a[1].U.ki.dwFlags = 4 | 2;
         int err;
-        if (!Native.SendAll(a, out err)) Native.ThrowInputError("文本输入", err);
+        Native.EnsureAllOrRelease("文本输入", a, out err);
         Thread.Sleep(2);
       }
     }
@@ -522,8 +522,13 @@ namespace QmModern {
     public bool LastRunWait = false;
     public int LastRunStyle = 1;
     int sx = 100, sy = 100;
+    public int StopAfterChecks = -1;
+    int _stopChecks;
 
-    public bool StopRequested() { return false; }
+    public bool StopRequested() {
+      if (StopAfterChecks >= 0) return _stopChecks++ >= StopAfterChecks;
+      return false;
+    }
     public void Delay(int ms) { Acts.Add("Delay:" + ms); VirtualMs += ms; }
     public void KeyPress(int vk, int count) { Acts.Add("KeyPress:" + vk + "x" + count); }
     public void KeyDown(int vk) { Acts.Add("KeyDown:" + vk); }

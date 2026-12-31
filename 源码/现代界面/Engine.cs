@@ -65,18 +65,42 @@ namespace QmModern {
       return false;
     }
 
-    /// <summary>发送整组输入并返回是否全部注入成功；失败时给出 GetLastError（UIPI 拦截通常为 5）。</summary>
-    public static bool SendAll(INPUT[] a, out int errorCode) {
+    /// <summary>发送整组输入并返回实际注入的事件数量；调用方必须判断是否全部注入成功（0&lt;n&lt;len 为部分成功）。</summary>
+    public static uint SendAll(INPUT[] a, out int errorCode) {
       uint n = SendInput((uint)a.Length, a, InputSize);
       errorCode = Marshal.GetLastWin32Error();
-      return n == (uint)a.Length;
+      return n;
+    }
+
+    /// <summary>部分注入后补发未注入的尾部事件（按键/鼠标的 down+up 序列中即补发抬起），返回补发数量；sender 可注入用于自测。</summary>
+    public static int ReleaseRemaining(INPUT[] a, uint inserted, Action<INPUT> sender) {
+      if (a == null || sender == null) return 0;
+      if (inserted == 0 || inserted >= (uint)a.Length) return 0;
+      int sent = 0;
+      for (uint i = inserted; i < (uint)a.Length; i++) {
+        try { sender(a[i]); sent++; } catch { }
+      }
+      return sent;
+    }
+
+    static void SendOneBestEffort(INPUT ev) {
+      try { INPUT[] one = new INPUT[] { ev }; int e; SendAll(one, out e); } catch { }
+    }
+
+    /// <summary>发送整组输入；任一事件未注入时先补发剩余抬起事件避免卡键，再抛出带实际注入数量的错误。</summary>
+    public static void EnsureAllOrRelease(string action, INPUT[] a, out int errorCode) {
+      uint n = SendAll(a, out errorCode);
+      if (n == (uint)a.Length) return;
+      if (n > 0) ReleaseRemaining(a, n, SendOneBestEffort);
+      throw new InvalidOperationException("发送" + action + "失败：仅注入 " + n + "/" + a.Length
+        + " 个输入事件，可能被系统或更高完整性级别窗口拦截（Win32 错误码 " + errorCode + "）");
     }
 
     public static void ThrowInputError(string action, int errorCode) {
       throw new InvalidOperationException("发送" + action + "失败：可能被系统或更高完整性级别窗口拦截（Win32 错误码 " + errorCode + "）");
     }
 
-    /// <summary>发送一次完整按键（按下+抬起）；工具循环用，不抛异常。</summary>
+    /// <summary>发送一次完整按键（按下+抬起）；工具循环用，不抛异常，但部分注入时补发抬起避免卡键。</summary>
     public static void TapKey(int vk) {
       INPUT[] a = new INPUT[2];
       a[0].type = 1;
@@ -86,7 +110,8 @@ namespace QmModern {
       a[1] = a[0];
       a[1].U.ki.dwFlags |= 2u;
       int err;
-      SendAll(a, out err);
+      uint n = SendAll(a, out err);
+      if (n > 0 && n < 2) ReleaseRemaining(a, n, SendOneBestEffort);
     }
 
     public static void TapKeyChecked(int vk) {
@@ -98,7 +123,7 @@ namespace QmModern {
       a[1] = a[0];
       a[1].U.ki.dwFlags |= 2u;
       int err;
-      if (!SendAll(a, out err)) ThrowInputError("按键", err);
+      EnsureAllOrRelease("按键", a, out err);
     }
 
     public static void TapMouse(MouseButtonKind button) {
@@ -112,7 +137,8 @@ namespace QmModern {
       a[0].type = 0; a[0].U.mi.dwFlags = down;
       a[1].type = 0; a[1].U.mi.dwFlags = up;
       int err;
-      SendAll(a, out err);
+      uint n = SendAll(a, out err);
+      if (n > 0 && n < 2) ReleaseRemaining(a, n, SendOneBestEffort);
     }
 
     public static void TapMouseChecked(MouseButtonKind button) {
@@ -126,7 +152,7 @@ namespace QmModern {
       a[0].type = 0; a[0].U.mi.dwFlags = down;
       a[1].type = 0; a[1].U.mi.dwFlags = up;
       int err;
-      if (!SendAll(a, out err)) ThrowInputError("鼠标点击", err);
+      EnsureAllOrRelease("鼠标点击", a, out err);
     }
 
     /// <summary>发送鼠标滚轮事件（delta 正数向上滚，负数向下滚；Windows 每格 120）。</summary>
@@ -137,7 +163,7 @@ namespace QmModern {
       a[0].U.mi.dwFlags = 0x0800u; // MOUSEEVENTF_WHEEL
       a[0].U.mi.mouseData = unchecked((uint)delta);
       int err;
-      if (!SendAll(a, out err)) ThrowInputError("鼠标滚轮", err);
+      EnsureAllOrRelease("鼠标滚轮", a, out err);
     }
   }
   #endregion

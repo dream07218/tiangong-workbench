@@ -35,6 +35,7 @@ namespace QmModern {
         it.Run();
         return "OK";
       } catch (QTestLimitException) { return "LIMIT"; }
+      catch (QStopException) { return "STOP"; }
       catch (QEndScriptException) { return "OK"; }
       catch (QError e) { return "ERR:" + e.Line + ":" + e.Message; }
       catch (Exception ex) { return "EX:" + ex.Message; }
@@ -48,6 +49,7 @@ namespace QmModern {
         it.Run();
         return "OK";
       } catch (QTestLimitException) { return "LIMIT"; }
+      catch (QStopException) { return "STOP"; }
       catch (QEndScriptException) { return "OK"; }
       catch (QError e) { return "ERR:" + e.Line + ":" + e.Message; }
       catch (Exception ex) { return "EX:" + ex.Message; }
@@ -1128,8 +1130,17 @@ namespace QmModern {
         MockScriptHost mh0 = new MockScriptHost();
         string rc0 = RunCode("MouseWheel 0\n", mh0, 100, 1);
         bool zeroErr = rc0.StartsWith("ERR:1:", StringComparison.Ordinal) && rc0.IndexOf("滚动量不能为 0", StringComparison.Ordinal) >= 0;
-        Check("MouseWheel 命令：正负滚动量/重复次数执行，0 滚动量报错", ok && zeroErr,
-          "rc=" + rc + " acts=" + acts + " zero=" + rc0);
+        // 部分注入兜底：按键按下+抬起序列仅成功注入 1 个事件时，必须补发未注入的抬起事件（避免卡键）
+        INPUT[] pair = new INPUT[2];
+        pair[0].type = 1; pair[0].U.ki.wVk = 65; pair[0].U.ki.dwFlags = 0;
+        pair[1] = pair[0]; pair[1].U.ki.dwFlags = 2;
+        INPUT released = default(INPUT);
+        int releasedCount = Native.ReleaseRemaining(pair, 1, delegate(INPUT ev) { released = ev; });
+        bool partialOk = releasedCount == 1 && released.type == 1 && (released.U.ki.dwFlags & 2u) != 0
+          && Native.ReleaseRemaining(pair, 0, delegate(INPUT ev) { }) == 0
+          && Native.ReleaseRemaining(pair, 2, delegate(INPUT ev) { }) == 0;
+        Check("MouseWheel 命令：正负滚动量/重复次数执行，0 滚动量报错，SendInput 部分注入补发抬起事件", ok && zeroErr && partialOk,
+          "rc=" + rc + " acts=" + acts + " zero=" + rc0 + " partial=" + partialOk);
       } catch (Exception ex) { Check("MouseWheel 命令", false, ex.ToString()); }
 
       // 18.24 宏录制中键与滚轮
@@ -1202,8 +1213,17 @@ namespace QmModern {
         string bigRc = RunCode("x = FileRead(\"huge.txt\")\n", bh, 50, 1);
         bool bigErr = bigRc.IndexOf("文件过大", StringComparison.Ordinal) >= 0;
         try { File.Delete(bigPath); } catch { }
-        Check("Plugin.File/File*：读写追加存在删除建目录、相对路径按脚本目录、GBK/UTF-8 BOM 自动识别、Web 仍明确拒绝、16MB 读取上限",
-          fileOk && encOk && webErr && bigErr, "file=" + fileOk + " enc=" + encOk + " web=" + webErr + " big=" + bigErr + " rc=" + frc + " facts=" + facts.Replace("\n", "\\n"));
+        // 读取过程中收到停止请求：必须原样传播 QStopException，不能被包装成“读取文件失败”脚本错误
+        string stopPath = Path.Combine(fdir, "stop-read.txt");
+        File.WriteAllText(stopPath, new string('x', 100000), new UTF8Encoding(false));
+        MockScriptHost sh = new MockScriptHost();
+        sh.MockDir = fdir;
+        sh.StopAfterChecks = 2; // 语句前检查通过，FileRead 起始检查通过，首块读取后的检查触发停止
+        string stopRc = RunCode("x = FileRead(\"stop-read.txt\")\n", sh, 50, 1);
+        bool stopOk = stopRc == "STOP";
+        try { File.Delete(stopPath); } catch { }
+        Check("Plugin.File/File*：读写追加存在删除建目录、相对路径按脚本目录、GBK/UTF-8 BOM 自动识别、Web 仍明确拒绝、16MB 读取上限、读取中途停止不被误报为运行错误",
+          fileOk && encOk && webErr && bigErr && stopOk, "file=" + fileOk + " enc=" + encOk + " web=" + webErr + " big=" + bigErr + " stop=" + stopRc + " rc=" + frc + " facts=" + facts.Replace("\n", "\\n"));
       } catch (Exception ex) { Check("Plugin.File 文件函数", false, ex.ToString()); }
 
       // 18.26 Plugin.Window 安全路径
@@ -1241,17 +1261,19 @@ namespace QmModern {
           + "c2 = d.Count\n"
           + "d.Item(\"b\") = 9\n"
           + "iv = d.Item(\"b\")\n"
+          + "If True Then d.Item(\"b\") = 7\n"
+          + "iv2 = d.Item(\"b\")\n"
           + "Set fso = CreateObject(\"Scripting.FileSystemObject\")\n"
           + "dn = fso.Drives.Count\n"
           + "fn = fso.GetSpecialFolder(0).Name\n"
           + "For i = 1 To 30\n"
           + "  Set tmp = CreateObject(\"Scripting.Dictionary\")\n"
           + "Next\n"
-          + "TracePrint c0 & \"|\" & m0 & \"|\" & m1 & \"|\" & c1 & \"|\" & c2 & \"|\" & iv & \"|\" & (dn > 0) & \"|\" & Len(fn)\n";
+          + "TracePrint c0 & \"|\" & m0 & \"|\" & m1 & \"|\" & c1 & \"|\" & c2 & \"|\" & iv & \"|\" & iv2 & \"|\" & (dn > 0) & \"|\" & Len(fn)\n";
         string crc = RunCode(ccode, ch, 2000, 1);
         string cacts = JoinActs(ch, 10);
-        bool ok = crc == "OK" && cacts.IndexOf("Trace:2|0|1|2|1|9|-1|", StringComparison.Ordinal) >= 0;
-        Check("COM 对象：方法调用 + 属性读取 + 属性赋值 + 子对象链式访问 + 带参数索引属性 + 循环创建对象释放（Scripting.Dictionary/FileSystemObject）",
+        bool ok = crc == "OK" && cacts.IndexOf("Trace:2|0|1|2|1|9|7|-1|", StringComparison.Ordinal) >= 0;
+        Check("COM 对象：方法调用 + 属性读取 + 属性赋值 + 子对象链式访问 + 带参数索引属性读写（含单行 If） + 循环创建对象释放（Scripting.Dictionary/FileSystemObject）",
           ok, "rc=" + crc + " acts=" + cacts);
       } catch (Exception ex) { Check("COM 属性读写", false, ex.ToString()); }
 
@@ -1295,7 +1317,7 @@ namespace QmModern {
         File.WriteAllText(Path.Combine(lsrc, "old1.Q"), "v2", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(lsrc, "old2.Q"), "v2", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(lsrc, ".tg-legacy-hashes.tsv"),
-          "old1.Q\t" + Sha256Text("v1") + "\nold2.Q\t" + Sha256Text("v1") + "\n", new UTF8Encoding(false));
+          "old1.Q\t" + Sha256Text("v0") + "\nold1.Q\t" + Sha256Text("v1") + "\nold2.Q\t" + Sha256Text("v1") + "\n", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(ldst, "old1.Q"), "v1", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(ldst, "old2.Q"), "user-edit", new UTF8Encoding(false));
         seedMi.Invoke(null, new object[] { lsrc, ldst });
@@ -1305,7 +1327,7 @@ namespace QmModern {
           && lmap.IndexOf("old1.Q\t", StringComparison.Ordinal) >= 0
           && lmap.IndexOf("old2.Q\t", StringComparison.Ordinal) < 0
           && !File.Exists(Path.Combine(ldst, ".tg-legacy-hashes.tsv"));
-        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制、旧版哈希认领未改旧副本",
+        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制、旧版哈希认领未改旧副本（单脚本多历史哈希）",
           first && second && third && legacyOk,
           "first=" + first + " second=" + second + " third=" + third + " legacy=" + legacyOk);
       } catch (Exception ex) { Check("内置脚本播种更新", false, ex.ToString()); }
