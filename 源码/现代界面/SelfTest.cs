@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows;
@@ -1192,8 +1193,17 @@ namespace QmModern {
 
         string webRc = RunCode("x = Plugin.Web.Something()\n", fh, 50, 1);
         bool webErr = webRc.IndexOf("未移植", StringComparison.Ordinal) >= 0;
-        Check("Plugin.File/File*：读写追加存在删除建目录、相对路径按脚本目录、GBK/UTF-8 BOM 自动识别、Web 仍明确拒绝",
-          fileOk && encOk && webErr, "file=" + fileOk + " enc=" + encOk + " web=" + webErr + " rc=" + frc + " facts=" + facts.Replace("\n", "\\n"));
+
+        // 大文件读取上限：16MB+1 应在读取前被拒绝，不把整文件读入内存
+        string bigPath = Path.Combine(fdir, "huge.txt");
+        using (FileStream bfs = new FileStream(bigPath, FileMode.Create, FileAccess.Write, FileShare.None)) { bfs.SetLength(16L * 1024 * 1024 + 1); }
+        MockScriptHost bh = new MockScriptHost();
+        bh.MockDir = fdir;
+        string bigRc = RunCode("x = FileRead(\"huge.txt\")\n", bh, 50, 1);
+        bool bigErr = bigRc.IndexOf("文件过大", StringComparison.Ordinal) >= 0;
+        try { File.Delete(bigPath); } catch { }
+        Check("Plugin.File/File*：读写追加存在删除建目录、相对路径按脚本目录、GBK/UTF-8 BOM 自动识别、Web 仍明确拒绝、16MB 读取上限",
+          fileOk && encOk && webErr && bigErr, "file=" + fileOk + " enc=" + encOk + " web=" + webErr + " big=" + bigErr + " rc=" + frc + " facts=" + facts.Replace("\n", "\\n"));
       } catch (Exception ex) { Check("Plugin.File 文件函数", false, ex.ToString()); }
 
       // 18.26 Plugin.Window 安全路径
@@ -1229,11 +1239,20 @@ namespace QmModern {
           + "c1 = d.Count\n"
           + "d.Remove \"a\"\n"
           + "c2 = d.Count\n"
-          + "TracePrint c0 & \"|\" & m0 & \"|\" & m1 & \"|\" & c1 & \"|\" & c2\n";
-        string crc = RunCode(ccode, ch, 200, 1);
+          + "d.Item(\"b\") = 9\n"
+          + "iv = d.Item(\"b\")\n"
+          + "Set fso = CreateObject(\"Scripting.FileSystemObject\")\n"
+          + "dn = fso.Drives.Count\n"
+          + "fn = fso.GetSpecialFolder(0).Name\n"
+          + "For i = 1 To 30\n"
+          + "  Set tmp = CreateObject(\"Scripting.Dictionary\")\n"
+          + "Next\n"
+          + "TracePrint c0 & \"|\" & m0 & \"|\" & m1 & \"|\" & c1 & \"|\" & c2 & \"|\" & iv & \"|\" & (dn > 0) & \"|\" & Len(fn)\n";
+        string crc = RunCode(ccode, ch, 2000, 1);
         string cacts = JoinActs(ch, 10);
-        bool ok = crc == "OK" && cacts.IndexOf("Trace:2|0|1|2|1", StringComparison.Ordinal) >= 0;
-        Check("COM 对象：方法调用 + 属性读取 + 属性赋值（Scripting.Dictionary）并正常释放", ok, "rc=" + crc + " acts=" + cacts);
+        bool ok = crc == "OK" && cacts.IndexOf("Trace:2|0|1|2|1|9|-1|", StringComparison.Ordinal) >= 0;
+        Check("COM 对象：方法调用 + 属性读取 + 属性赋值 + 子对象链式访问 + 带参数索引属性 + 循环创建对象释放（Scripting.Dictionary/FileSystemObject）",
+          ok, "rc=" + crc + " acts=" + cacts);
       } catch (Exception ex) { Check("COM 属性读写", false, ex.ToString()); }
 
       // 18.28 全用户内置脚本播种：官方更新覆盖未改动文件、用户修改不覆盖、map 跟踪
@@ -1267,8 +1286,28 @@ namespace QmModern {
           && mapText.IndexOf("a.Q\t", StringComparison.Ordinal) < 0
           && mapText.IndexOf("b.Q\t", StringComparison.Ordinal) < 0
           && mapText.IndexOf("c.Q\t", StringComparison.Ordinal) >= 0;
-        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制", first && second && third,
-          "first=" + first + " second=" + second + " third=" + third);
+
+        // 旧版升级（无 .tg-seeded.tsv）：旧模板哈希命中 .tg-legacy-hashes.tsv 的未改副本应更新；用户改过的保留并取消跟踪；元数据文件不播种
+        string lsrc = Path.Combine(sroot, "legacy_src");
+        string ldst = Path.Combine(sroot, "legacy_dst");
+        Directory.CreateDirectory(lsrc);
+        Directory.CreateDirectory(ldst);
+        File.WriteAllText(Path.Combine(lsrc, "old1.Q"), "v2", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(lsrc, "old2.Q"), "v2", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(lsrc, ".tg-legacy-hashes.tsv"),
+          "old1.Q\t" + Sha256Text("v1") + "\nold2.Q\t" + Sha256Text("v1") + "\n", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(ldst, "old1.Q"), "v1", new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(ldst, "old2.Q"), "user-edit", new UTF8Encoding(false));
+        seedMi.Invoke(null, new object[] { lsrc, ldst });
+        string lmap = File.ReadAllText(Path.Combine(ldst, ".tg-seeded.tsv"));
+        bool legacyOk = File.ReadAllText(Path.Combine(ldst, "old1.Q")) == "v2"
+          && File.ReadAllText(Path.Combine(ldst, "old2.Q")) == "user-edit"
+          && lmap.IndexOf("old1.Q\t", StringComparison.Ordinal) >= 0
+          && lmap.IndexOf("old2.Q\t", StringComparison.Ordinal) < 0
+          && !File.Exists(Path.Combine(ldst, ".tg-legacy-hashes.tsv"));
+        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制、旧版哈希认领未改旧副本",
+          first && second && third && legacyOk,
+          "first=" + first + " second=" + second + " third=" + third + " legacy=" + legacyOk);
       } catch (Exception ex) { Check("内置脚本播种更新", false, ex.ToString()); }
 
       // 18.29 脚本风险确认覆盖新指令
@@ -1277,16 +1316,29 @@ namespace QmModern {
         string r1 = MainWindow.DescribeScriptRisks("Plugin.File.Write \"a.txt\", \"x\"");
         string r2 = MainWindow.DescribeScriptRisks("Plugin.Window.Close 0");
         string r3 = MainWindow.DescribeScriptRisks("TracePrint 1");
+        string r4 = MainWindow.DescribeScriptRisks("Plugin . File.Write \"a.txt\", \"x\"");
+        string r5 = MainWindow.DescribeScriptRisks("Plugin . Window.Close 0");
         bool ok = r1 != null && r1.IndexOf("Plugin.File", StringComparison.Ordinal) >= 0
-          && r2 != null && r2.IndexOf("Plugin.Window", StringComparison.Ordinal) >= 0 && r3 == null;
-        Check("脚本风险提示：Plugin.File 与 Plugin.Window 触发运行前确认，普通脚本不提示", ok,
-          "file=" + (r1 != null) + " win=" + (r2 != null) + " plain=" + (r3 == null));
+          && r2 != null && r2.IndexOf("Plugin.Window", StringComparison.Ordinal) >= 0 && r3 == null
+          && r4 != null && r4.IndexOf("Plugin.File", StringComparison.Ordinal) >= 0
+          && r5 != null && r5.IndexOf("Plugin.Window", StringComparison.Ordinal) >= 0;
+        Check("脚本风险提示：Plugin.File 与 Plugin.Window（含点号两侧空白）触发运行前确认，普通脚本不提示", ok,
+          "file=" + (r1 != null) + " win=" + (r2 != null) + " plain=" + (r3 == null) + " wsFile=" + (r4 != null) + " wsWin=" + (r5 != null));
       } catch (Exception ex) { Check("脚本风险提示扩展", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);
       try { File.WriteAllText(outPath, _r.ToString(), new UTF8Encoding(false)); } catch { }
       return _fail == 0 ? 0 : 1;
+    }
+
+    static string Sha256Text(string text) {
+      using (SHA256 sha = SHA256.Create()) {
+        byte[] h = sha.ComputeHash(new UTF8Encoding(false).GetBytes(text ?? ""));
+        StringBuilder sb = new StringBuilder(h.Length * 2);
+        for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
+        return sb.ToString();
+      }
     }
 
     static string WaitDone(int timeoutMs) {

@@ -182,18 +182,24 @@ try {
 
   # 服务目录 ACL 规则（无需管理员即可验证：在临时目录上应用与全用户安装相同的 ACL）
   $aclDir = Join-Path $work 'acl service'
+  New-Item -ItemType Directory -Force -Path $aclDir | Out-Null
+  $preAcl = Get-Acl -LiteralPath $aclDir
+  $selfSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $preAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($selfSid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+  Set-Acl -LiteralPath $aclDir -AclObject $preAcl
   $code = Invoke-Exe $Setup @('--test-service-acl', $aclDir)
-  $acl = $null; $usersRule = $null
+  $acl = $null; $usersRule = $null; $selfRule = $null
   if (Test-Path -LiteralPath $aclDir) {
     $acl = Get-Acl -LiteralPath $aclDir
     foreach ($r in $acl.Access) {
       try { $sid = $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
-      if ($sid -eq 'S-1-5-32-545' -and $r.AccessControlType -eq 'Allow') { $usersRule = $r; break }
+      if ($sid -eq 'S-1-5-32-545' -and $r.AccessControlType -eq 'Allow') { $usersRule = $r }
+      if ($sid -eq $selfSid.Value -and $r.AccessControlType -eq 'Allow') { $selfRule = $r }
     }
   }
   $userRights = if ($usersRule) { [int]$usersRule.FileSystemRights } else { -1 }
-  $aclOk = ($code -eq 0) -and $acl -and ($acl.AreAccessRulesProtected -eq $true) -and $usersRule -and (($userRights -band 0x200A9) -eq 0x200A9) -and (($userRights -band 0xD0156) -eq 0)
-  Check '服务目录 ACL：Users 仅读取执行、无写删权限、继承已保护' $aclOk "exit=$code protected=$($acl.AreAccessRulesProtected) rights=$userRights"
+  $aclOk = ($code -eq 0) -and $acl -and ($acl.AreAccessRulesProtected -eq $true) -and $usersRule -and (($userRights -band 0x200A9) -eq 0x200A9) -and (($userRights -band 0xD0156) -eq 0) -and (-not $selfRule)
+  Check '服务目录 ACL：Users 仅读取执行、无写删权限、继承已保护、预置显式 ACE 被重建清除' $aclOk "exit=$code protected=$($acl.AreAccessRulesProtected) rights=$userRights explicitSelf=$([bool]$selfRule)"
   try {
     if ($acl) {
       $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -271,6 +277,9 @@ try {
   $afterOfficial = Get-GbkText $official.FullName
   Check '升级保留用户修改过的官方脚本' ($afterOfficial.Contains('e2e-user-edit-marker')) $official.Name
   Check '升级保留用户新增的自定义脚本' (Test-Path -LiteralPath $custom)
+  $legacyMapPath = Join-Path $app1 '脚本库\.tg-legacy-hashes.tsv'
+  $legacyMapText = if (Test-Path -LiteralPath $legacyMapPath) { [IO.File]::ReadAllText($legacyMapPath, [Text.Encoding]::UTF8) } else { '' }
+  Check '升级记录旧版官方脚本模板哈希（供无 .tg-seeded.tsv 的旧用户副本认领更新）' ((Test-Path -LiteralPath $legacyMapPath) -and ($legacyMapText -like "*$($official.Name)`t*"))
   Check '升级后桌面快捷方式未受影响' (Test-Path -LiteralPath $deskLnk)
 
   # ---------- 3. 修复安装：恢复被改动的官方脚本，保留用户新增文件 ----------
@@ -393,10 +402,40 @@ try {
   $code = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
   $keptOk = ($code -eq 1) -and ([IO.File]::ReadAllText((Join-Path $rec2 'old2.txt')) -eq 'ORIGINAL-OLD-2') -and (-not (Test-Path -LiteralPath (Join-Path $rec2 'created2.txt'))) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $bak2) -and (Test-Path -LiteralPath $workRoot) -and (-not (Test-Path -LiteralPath $stage2))
   Check '恢复失败保留现场：备份哈希校验失败时不删除恢复日志与备份，下次启动仍可重试' $keptOk "exit=$code journal=$(Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) bak=$(Test-Path -LiteralPath $bak2)"
+  $journalSnap = [IO.File]::ReadAllText((Join-Path $service 'pending-install.txt'), [Text.Encoding]::UTF8)
+  $codeRetry = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $retryKept = ($codeRetry -eq 1) -and ([IO.File]::ReadAllText((Join-Path $service 'pending-install.txt'), [Text.Encoding]::UTF8) -eq $journalSnap) -and (Test-Path -LiteralPath $bak2)
+  Check '恢复失败后再次安装被拒绝且不覆盖原恢复日志与备份' $retryKept "exit=$codeRetry"
   $uninstGuard = Invoke-ExeCapture (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app2)
   Check '存在未完成恢复日志时卸载被拒绝并提示先重新运行安装程序完成恢复' ($uninstGuard.Code -eq 1 -and $uninstGuard.Out.Contains('回滚日志') -and (Test-Path -LiteralPath $appExe2) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))) "exit=$($uninstGuard.Code) out=$($uninstGuard.Out)"
   Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $bak2, $rec2, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  # ---------- 4c. 普通载荷备份哈希校验：__files.sha256 与备份内容不符时拒绝用损坏备份覆盖当前文件 ----------
+  $rec3 = Join-Path $work 'recover_payload_hash_app'
+  $bak3 = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  $stage3 = Join-Path $workRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $rec3, $bak3, $stage3 | Out-Null
+  [IO.File]::WriteAllText((Join-Path $rec3 'payload.txt'), 'CURRENT-GOOD', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $bak3 'payload.txt'), 'CORRUPTED-HALF', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $bak3 '__files.sha256'), ("payload.txt`t" + ('0' * 64) + "`n"), (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText((Join-Path $bak3 '__uninstall_registry.txt'), "present`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($rec3, $bak3, $stage3), (New-Object Text.UTF8Encoding($false)))
+  $code3 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $payloadGuardOk = ($code3 -eq 1) -and ([IO.File]::ReadAllText((Join-Path $rec3 'payload.txt'), [Text.Encoding]::UTF8) -eq 'CURRENT-GOOD') -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $bak3)
+  Check '普通载荷备份完整性：__files.sha256 不匹配时拒绝覆盖当前文件并保留日志/备份' $payloadGuardOk "exit=$code3 cur=$([IO.File]::ReadAllText((Join-Path $rec3 'payload.txt'), [Text.Encoding]::UTF8))"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $bak3, $rec3, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  # ---------- 4d. 损坏/截断的恢复日志不再被静默删除：保留现场并拒绝继续安装 ----------
+  New-Item -ItemType Directory -Force -Path $service | Out-Null
+  $corruptJournal = Join-Path $service 'pending-install.txt'
+  [IO.File]::WriteAllText($corruptJournal, "truncated-journal`n", (New-Object Text.UTF8Encoding($false)))
+  $code4 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $corruptKept = ($code4 -eq 1) -and (Test-Path -LiteralPath $corruptJournal) -and ([IO.File]::ReadAllText($corruptJournal, [Text.Encoding]::UTF8) -eq "truncated-journal`n")
+  Check '损坏的恢复日志保留现场并拒绝继续安装（不再静默删除）' $corruptKept "exit=$code4 kept=$(Test-Path -LiteralPath $corruptJournal)"
+  Remove-Item -LiteralPath $corruptJournal -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
 
   # ---------- 5. 卸载（当前安装为换目录后的 app2）：只删清单内未改动文件，保留用户脚本，自清理助手/日志 ----------
   $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app2)
@@ -471,7 +510,7 @@ finally {
 }
 
 Write-Host ("E2E 结果: PASS {0} / FAIL {1}" -f $script:passCount, $script:failCount)
-# 文档基线固定按非管理员环境的 65 项口径计；管理员环境额外执行 6 项全用户正向检查，但不计入文档基线，避免 CI 与文档计数漂移。
+# 文档基线固定按非管理员环境的实测项数计；管理员环境额外执行 6 项全用户正向检查，但不计入文档基线，避免 CI 与文档计数漂移。
 $docBaseline = if ($isAdmin) { $script:passCount - 6 } else { $script:passCount }
 Write-Host ("E2E 文档基线: PASS {0} / FAIL {1}" -f $docBaseline, $script:failCount)
 if ($script:failCount -gt 0) { exit 1 }

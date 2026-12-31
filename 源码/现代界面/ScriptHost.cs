@@ -114,7 +114,7 @@ namespace QmModern {
     public void KeyPress(int vk, int count) {
       for (int i = 0; i < count; i++) {
         if (StopRequested()) throw new QStopException();
-        Native.TapKey(vk);
+        Native.TapKeyChecked(vk);
         if (count > 1) { Thread.Sleep(28); }
       }
     }
@@ -130,7 +130,8 @@ namespace QmModern {
 
     public void KeyDown(int vk) {
       INPUT[] a = new INPUT[] { MakeKey(vk, false) };
-      Win.SendInput(1, a, Native.InputSize);
+      int err;
+      if (!Native.SendAll(a, out err)) Native.ThrowInputError("按键按下", err);
       lock (HeldKeysGate) {
         if (_heldKeys.Add(vk)) {
           int c;
@@ -141,7 +142,8 @@ namespace QmModern {
     }
     public void KeyUp(int vk) {
       INPUT[] a = new INPUT[] { MakeKey(vk, true) };
-      Win.SendInput(1, a, Native.InputSize);
+      int err;
+      if (!Native.SendAll(a, out err)) Native.ThrowInputError("按键抬起", err);
       lock (HeldKeysGate) {
         if (_heldKeys.Remove(vk)) {
           int c;
@@ -202,7 +204,8 @@ namespace QmModern {
         INPUT[] a = new INPUT[2];
         a[0].type = 1; a[0].U.ki.wScan = text[i]; a[0].U.ki.dwFlags = 4; // KEYEVENTF_UNICODE
         a[1] = a[0]; a[1].U.ki.dwFlags = 4 | 2;
-        Win.SendInput(2, a, Native.InputSize);
+        int err;
+        if (!Native.SendAll(a, out err)) Native.ThrowInputError("文本输入", err);
         Thread.Sleep(2);
       }
     }
@@ -210,7 +213,7 @@ namespace QmModern {
     public void MouseClick(MouseButtonKind button, int count) {
       for (int i = 0; i < count; i++) {
         if (StopRequested()) throw new QStopException();
-        Native.TapMouse(button);
+        Native.TapMouseChecked(button);
         if (count > 1) Thread.Sleep(28);
       }
     }

@@ -65,7 +65,18 @@ namespace QmModern {
       return false;
     }
 
-    /// <summary>发送一次完整按键（按下+抬起）</summary>
+    /// <summary>发送整组输入并返回是否全部注入成功；失败时给出 GetLastError（UIPI 拦截通常为 5）。</summary>
+    public static bool SendAll(INPUT[] a, out int errorCode) {
+      uint n = SendInput((uint)a.Length, a, InputSize);
+      errorCode = Marshal.GetLastWin32Error();
+      return n == (uint)a.Length;
+    }
+
+    public static void ThrowInputError(string action, int errorCode) {
+      throw new InvalidOperationException("发送" + action + "失败：可能被系统或更高完整性级别窗口拦截（Win32 错误码 " + errorCode + "）");
+    }
+
+    /// <summary>发送一次完整按键（按下+抬起）；工具循环用，不抛异常。</summary>
     public static void TapKey(int vk) {
       INPUT[] a = new INPUT[2];
       a[0].type = 1;
@@ -74,7 +85,20 @@ namespace QmModern {
       a[0].U.ki.dwFlags = IsExtendedKey(vk) ? 1u : 0u;
       a[1] = a[0];
       a[1].U.ki.dwFlags |= 2u;
-      SendInput(2, a, InputSize);
+      int err;
+      SendAll(a, out err);
+    }
+
+    public static void TapKeyChecked(int vk) {
+      INPUT[] a = new INPUT[2];
+      a[0].type = 1;
+      a[0].U.ki.wVk = (ushort)vk;
+      a[0].U.ki.wScan = (ushort)MapVirtualKey((uint)vk, 0);
+      a[0].U.ki.dwFlags = IsExtendedKey(vk) ? 1u : 0u;
+      a[1] = a[0];
+      a[1].U.ki.dwFlags |= 2u;
+      int err;
+      if (!SendAll(a, out err)) ThrowInputError("按键", err);
     }
 
     public static void TapMouse(MouseButtonKind button) {
@@ -87,7 +111,22 @@ namespace QmModern {
       INPUT[] a = new INPUT[2];
       a[0].type = 0; a[0].U.mi.dwFlags = down;
       a[1].type = 0; a[1].U.mi.dwFlags = up;
-      SendInput(2, a, InputSize);
+      int err;
+      SendAll(a, out err);
+    }
+
+    public static void TapMouseChecked(MouseButtonKind button) {
+      uint down, up;
+      switch (button) {
+        case MouseButtonKind.Right: down = 0x0008u; up = 0x0010u; break;
+        case MouseButtonKind.Middle: down = 0x0020u; up = 0x0040u; break;
+        default: down = 0x0002u; up = 0x0004u; break;
+      }
+      INPUT[] a = new INPUT[2];
+      a[0].type = 0; a[0].U.mi.dwFlags = down;
+      a[1].type = 0; a[1].U.mi.dwFlags = up;
+      int err;
+      if (!SendAll(a, out err)) ThrowInputError("鼠标点击", err);
     }
 
     /// <summary>发送鼠标滚轮事件（delta 正数向上滚，负数向下滚；Windows 每格 120）。</summary>
@@ -97,7 +136,8 @@ namespace QmModern {
       a[0].type = 0;
       a[0].U.mi.dwFlags = 0x0800u; // MOUSEEVENTF_WHEEL
       a[0].U.mi.mouseData = unchecked((uint)delta);
-      SendInput(1, a, InputSize);
+      int err;
+      if (!SendAll(a, out err)) ThrowInputError("鼠标滚轮", err);
     }
   }
   #endregion
@@ -536,6 +576,42 @@ namespace QmModern {
         try { t.Join(Math.Max(1, timeoutMs)); } catch { }
       }
       try { Win32ScriptHost.ForceReleaseAllHeldKeys(); } catch { }
+    }
+
+    /// <summary>异步版本：在后台等待线程退出，避免关闭窗口时阻塞 UI 线程；completed 在线程退出/超时后调用（可能在后台线程）。</summary>
+    public static void StopScriptAndWaitAsync(int timeoutMs, Action<bool> completed) {
+      if (ActiveId != "qscript") { if (completed != null) completed(true); return; }
+      Thread t = _thread;
+      StopAll();
+      Thread w = new Thread(delegate () {
+        bool exited = false;
+        try {
+          if (t == null || t == Thread.CurrentThread) exited = true;
+          else exited = t.Join(Math.Max(1, timeoutMs));
+        } catch { }
+        try { Win32ScriptHost.ForceReleaseAllHeldKeys(); } catch { }
+        if (completed != null) { try { completed(exited); } catch { } }
+      });
+      w.IsBackground = true;
+      w.Name = "tg-close-script";
+      w.Start();
+    }
+
+    public static void StopRecorderAndWaitAsync(int timeoutMs, Action<bool> completed) {
+      if (ActiveId != "recorder") { if (completed != null) completed(true); return; }
+      Thread t = _thread;
+      StopAll();
+      Thread w = new Thread(delegate () {
+        bool exited = false;
+        try {
+          if (t == null || t == Thread.CurrentThread) exited = true;
+          else exited = t.Join(Math.Max(1, timeoutMs));
+        } catch { }
+        if (completed != null) { try { completed(exited); } catch { } }
+      });
+      w.IsBackground = true;
+      w.Name = "tg-close-recorder";
+      w.Start();
     }
 
     static void Work(string id, int g) {
