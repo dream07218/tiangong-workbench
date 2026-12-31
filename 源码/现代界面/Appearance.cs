@@ -37,6 +37,11 @@ namespace QmModern {
     RadioButton[] _patternChips = new RadioButton[4];
     readonly List<Border> _presetBorders = new List<Border>();
     Border _previewHost;
+    FrameworkElement _previewRoot;
+    string _previewVisualKey = "";
+    TextBlock _pvBrandText, _pvMetaText;
+    Rectangle _pvMetaSep;
+    ColumnDefinition _pvSideCol;
     Button _resetBtn;
     bool _sync;
 
@@ -100,6 +105,7 @@ namespace QmModern {
       _hexBox.Padding = new Thickness(10, 6, 10, 6);
       _hexBox.Text = string.IsNullOrEmpty(Config.AccentHex) ? (Theme.IsDark ? DefaultHexDark : DefaultHexLight) : Config.AccentHex;
       _hexBox.KeyDown += delegate (object s, KeyEventArgs e) { if (e.Key == Key.Enter) { ApplyHex(); e.Handled = true; } };
+      _hexBox.ToolTip = "留空或输入自动流金默认色（" + DefaultHexDark + " / " + DefaultHexLight + "）即随深浅主题自动适配";
       Button apply = Ui.Small(Ui.PrimaryBtn("应用色号", delegate { ApplyHex(); }), 12, new Thickness(12, 6, 12, 6));
       apply.Margin = new Thickness(8, 0, 0, 0);
       Button pick = Ui.Small(Ui.SubtleBtn("屏幕取色", delegate { PickFromScreen(); }), 12, new Thickness(12, 6, 12, 6));
@@ -266,18 +272,32 @@ namespace QmModern {
       return b;
     }
 
+    internal static bool IsAutoDefaultHex(string normalizedHex) {
+      if (string.IsNullOrEmpty(normalizedHex)) return true;
+      return string.Equals(normalizedHex, DefaultHexDark, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(normalizedHex, DefaultHexLight, StringComparison.OrdinalIgnoreCase);
+    }
+
     void ApplyHex() {
       string raw = (_hexBox.Text ?? "").Trim();
       if (raw.Length == 0) {
         _win.SetAccent("");
         _hexMsg.Foreground = Theme.Text3;
-        _hexMsg.Text = "已恢复默认流金（随深浅色自动适配）。";
+        _hexMsg.Text = "已恢复自动流金（随深浅色自动适配）。";
         return;
       }
       string norm = Theme.NormalizeHex(raw);
       if (norm == null) {
         _hexMsg.Text = "格式不对：请输入 #RRGGBB 或 #RGB，例如 #3D7EFF。";
         _hexMsg.Foreground = Theme.Danger;
+        return;
+      }
+      if (IsAutoDefaultHex(norm)) {
+        // 输入框预填的就是自动默认色：再次点「应用色号」不能把自动流金钉死成固定色，应保持自动适配
+        _win.SetAccent("");
+        _hexBox.Text = Theme.IsDark ? DefaultHexDark : DefaultHexLight;
+        _hexMsg.Foreground = Theme.Text3;
+        _hexMsg.Text = "该色号是自动流金默认色，已保持「自动流金」（深色 " + DefaultHexDark + " / 浅色 " + DefaultHexLight + " 随主题自动切换）。";
         return;
       }
       _hexMsg.Foreground = Theme.Text3;
@@ -298,9 +318,17 @@ namespace QmModern {
       }
       string norm = Theme.NormalizeHex(res.Text);
       if (norm == null) { _hexMsg.Foreground = Theme.Danger; _hexMsg.Text = "取到的颜色无法识别：" + res.Text; return; }
-      _hexMsg.Foreground = Theme.Text3;
-      _win.SetAccent(norm);
-      _hexMsg.Text = "已从屏幕取色并应用：" + norm + "（坐标 " + res.X + ", " + res.Y + "）。";
+      bool clipOk = res.ClipboardOk;
+      bool auto = IsAutoDefaultHex(norm);
+      if (auto) {
+        _win.SetAccent("");
+        _hexMsg.Foreground = clipOk ? Theme.Text3 : Theme.Warn;
+        _hexMsg.Text = "取到自动流金默认色并已应用（坐标 " + res.X + ", " + res.Y + "）" + (clipOk ? "。" : "；但复制色号到剪贴板失败，可能被其他程序占用。");
+      } else {
+        _win.SetAccent(norm);
+        _hexMsg.Foreground = clipOk ? Theme.Text3 : Theme.Warn;
+        _hexMsg.Text = "已从屏幕取色并应用：" + norm + "（坐标 " + res.X + ", " + res.Y + "）" + (clipOk ? "。" : "；但复制色号到剪贴板失败，可能被其他程序占用。");
+      }
     }
 
     public void SyncFromState() {
@@ -330,12 +358,35 @@ namespace QmModern {
       RefreshPreview();
     }
 
+    string PreviewVisualKey() {
+      return (Theme.IsDark ? "d" : "l") + "|" + (Theme.IsHighContrast ? "hc" : "n") + "|"
+        + (Config.AccentHex ?? "") + "|" + (Config.Pattern ?? "dots");
+    }
+
+    void ApplyPreviewState() {
+      if (_previewRoot == null) return;
+      string brand = Config.BrandName ?? ""; if (brand.Trim().Length == 0) brand = "天工";
+      string meta = Config.BrandMeta ?? "";
+      if (_pvBrandText != null) _pvBrandText.Text = brand;
+      if (_pvMetaText != null) { _pvMetaText.Text = meta; _pvMetaText.Visibility = meta.Length > 0 ? Visibility.Visible : Visibility.Collapsed; }
+      if (_pvMetaSep != null) _pvMetaSep.Visibility = meta.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+      if (_pvSideCol != null) _pvSideCol.Width = new GridLength((int)Math.Round(Math.Max(176, Math.Min(280, Config.SideWidth)) * 0.36));
+    }
+
     public void RefreshPreview() {
       if (_previewHost == null) return;
       string accentInfo = string.IsNullOrEmpty(Config.AccentHex) ? "默认流金" : "自定义 " + Config.AccentHex;
       string patName = Config.Pattern == "grid" ? "经纬" : Config.Pattern == "lines" ? "流光" : Config.Pattern == "none" ? "无底纹" : "星砂";
       _previewMeta.Text = (Theme.IsDark ? "深色" : "浅色") + " · " + accentInfo + " · 底纹 " + patName + " · 侧栏 " + Config.SideWidth + " px";
-      _previewHost.Child = BuildPreview();
+      // 只有主题/强调色/底纹/高对比度变化才重建控件树；品牌输入与侧栏拖动只做原位更新，保留已有图标牌弱引用
+      string key = PreviewVisualKey();
+      if (_previewRoot == null || !string.Equals(_previewVisualKey, key, StringComparison.Ordinal)) {
+        _previewRoot = BuildPreview();
+        _previewVisualKey = key;
+        _previewHost.Child = _previewRoot;
+      } else {
+        ApplyPreviewState();
+      }
     }
 
     FrameworkElement BuildPreview() {
@@ -362,10 +413,18 @@ namespace QmModern {
       StackPanel bs = new StackPanel(); bs.Orientation = Orientation.Horizontal; bs.VerticalAlignment = VerticalAlignment.Center;
       FrameworkElement logo = Ui.Logo(16); logo.VerticalAlignment = VerticalAlignment.Center;
       TextBlock bn = Ui.Serif(brand, 10.5, Theme.TitleFg, true); bn.Margin = new Thickness(6, 0, 0, 0); bn.VerticalAlignment = VerticalAlignment.Center; bn.TextTrimming = TextTrimming.None;
+      _pvBrandText = bn;
       bs.Children.Add(logo); bs.Children.Add(bn);
       if (meta.Length > 0) {
         Rectangle sep = new Rectangle(); sep.Width = 1; sep.Height = 9; sep.Fill = Theme.TitleDim; sep.Opacity = 0.6; sep.Margin = new Thickness(7, 0, 7, 0); sep.VerticalAlignment = VerticalAlignment.Center;
         TextBlock mt = Ui.Mono(meta, 6.8, Theme.TitleDim, false); mt.VerticalAlignment = VerticalAlignment.Center; mt.TextTrimming = TextTrimming.None;
+        _pvMetaSep = sep; _pvMetaText = mt;
+        bs.Children.Add(sep); bs.Children.Add(mt);
+      } else {
+        // 空副标时仍保留占位控件，之后输入品牌副标可原位显示而无需重建整个预览
+        Rectangle sep = new Rectangle(); sep.Width = 1; sep.Height = 9; sep.Fill = Theme.TitleDim; sep.Opacity = 0.6; sep.Margin = new Thickness(7, 0, 7, 0); sep.VerticalAlignment = VerticalAlignment.Center; sep.Visibility = Visibility.Collapsed;
+        TextBlock mt = Ui.Mono("", 6.8, Theme.TitleDim, false); mt.VerticalAlignment = VerticalAlignment.Center; mt.TextTrimming = TextTrimming.None; mt.Visibility = Visibility.Collapsed;
+        _pvMetaSep = sep; _pvMetaText = mt;
         bs.Children.Add(sep); bs.Children.Add(mt);
       }
       bar.Child = bs;
@@ -374,7 +433,8 @@ namespace QmModern {
       // 迷你主体：侧栏 + 主区
       Grid body = new Grid();
       int sw = (int)Math.Round(Math.Max(176, Math.Min(280, Config.SideWidth)) * 0.36);
-      body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(sw) });
+      _pvSideCol = new ColumnDefinition { Width = new GridLength(sw) };
+      body.ColumnDefinitions.Add(_pvSideCol);
       body.ColumnDefinitions.Add(new ColumnDefinition());
 
       Border side = new Border();

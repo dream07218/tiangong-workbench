@@ -177,19 +177,32 @@ namespace QmModern {
     }
 
     public int WaitKey() {
-      // 先等所有键松开，避免误触发
-      Thread.Sleep(30);
-      while (true) {
-        if (StopRequested()) throw new QStopException();
+      return WaitForKeyPress(StopRequested, delegate (int vk) { return (Win.GetAsyncKeyState(vk) & 0x8000) != 0; }, delegate (int ms) { Thread.Sleep(ms); });
+    }
+
+    /// <summary>先等待所有非鼠标按键松开（最多 1.5 秒，避免把启动脚本的热键本身当成按键），再等待一次新的按下。</summary>
+    public static int WaitForKeyPress(Func<bool> stopRequested, Func<int, bool> isKeyDown, Action<int> sleep) {
+      if (isKeyDown == null || sleep == null) throw new ArgumentNullException();
+      for (int waited = 0; waited < 1500; waited += 10) {
+        if (stopRequested != null && stopRequested()) throw new QStopException();
+        bool any = false;
         for (int vk = 1; vk < 255; vk++) {
-          if (vk >= 1 && vk <= 6) continue; // 鼠标按键不算
-          short st = Win.GetAsyncKeyState(vk);
-          if ((st & 0x8000) != 0) {
-            Thread.Sleep(20);
+          if (vk <= 6) continue; // 鼠标按键不算
+          if (isKeyDown(vk)) { any = true; break; }
+        }
+        if (!any) break;
+        sleep(10);
+      }
+      while (true) {
+        if (stopRequested != null && stopRequested()) throw new QStopException();
+        for (int vk = 1; vk < 255; vk++) {
+          if (vk <= 6) continue;
+          if (isKeyDown(vk)) {
+            sleep(20);
             return vk;
           }
         }
-        Thread.Sleep(10);
+        sleep(10);
       }
     }
 
@@ -240,7 +253,6 @@ namespace QmModern {
         // ShellExecuteEx 可能加载 Shell 扩展（COM），必须在 STA 线程调用；脚本工作线程是 MTA，这里用短命 STA 线程只负责发起并取回进程句柄
         int shellErr = 0;
         IntPtr launched = IntPtr.Zero;
-        bool launchTimedOut = false;
         object gate = new object();
         bool abandoned = false;
         Thread sta = new Thread(delegate () {
@@ -258,14 +270,23 @@ namespace QmModern {
         sta.IsBackground = true;
         sta.SetApartmentState(ApartmentState.STA);
         sta.Start();
-        if (!sta.Join(15000)) {
-          launchTimedOut = true;
-          IntPtr late = IntPtr.Zero;
-          lock (gate) { abandoned = true; late = launched; launched = IntPtr.Zero; }
-          if (late != IntPtr.Zero) Win.CloseHandle(late);
-          sta.Join(200);
+        // 分片等待并响应停止键；不设硬超时，避免用户正在处理 UAC 提示时被误报为启动失败。
+        // 若 ShellExecuteEx 长时间不返回（例如 UAC 等待或 Shell 扩展卡住），超过 15 秒只记录日志并继续等待，脚本可随时用停止键放弃。
+        Stopwatch shellSw = Stopwatch.StartNew();
+        bool loggedSlow = false;
+        while (!sta.Join(100)) {
+          if (StopRequested()) {
+            IntPtr late = IntPtr.Zero;
+            lock (gate) { abandoned = true; late = launched; launched = IntPtr.Zero; }
+            if (late != IntPtr.Zero) Win.CloseHandle(late);
+            Program.Log("Q RunCommand wait: 用户停止，已放弃等待 Shell 启动请求: " + file);
+            throw new QStopException();
+          }
+          if (!loggedSlow && shellSw.ElapsedMilliseconds >= 15000) {
+            loggedSlow = true;
+            Program.Log("Q RunCommand wait: Shell 启动请求等待超过 15 秒（可能正在等待 UAC 或 Shell 扩展），继续等待: " + file);
+          }
         }
-        if (launchTimedOut) throw new InvalidOperationException("启动程序失败：Shell 启动请求超时。");
         if (shellErr != 0) throw new Win32Exception(shellErr);
         if (launched == IntPtr.Zero) {
           Program.Log("Q RunCommand wait: ShellExecuteEx 未返回进程句柄（目标由已有进程/URL 关联接管），无法等待: " + file);
@@ -309,11 +330,10 @@ namespace QmModern {
       if (text.Length == 0) return;
       if (text[0] == '"') {
         int end = text.IndexOf('"', 1);
-        if (end > 1) {
-          file = text.Substring(1, end - 1);
-          args = text.Substring(end + 1).TrimStart();
-          return;
-        }
+        if (end < 0) throw new ArgumentException("启动程序失败：命令路径的引号未闭合（" + text + "）。");
+        file = text.Substring(1, end - 1);
+        args = text.Substring(end + 1).TrimStart();
+        return;
       }
       if (text.IndexOf(' ') < 0 && text.IndexOf('\t') < 0) { file = text; return; }
       try { if (File.Exists(text)) { file = text; return; } } catch { }
@@ -401,7 +421,9 @@ namespace QmModern {
     }
 
     public string GetClipboard() { return ClipboardUtil.GetText(); }
-    public void SetClipboard(string text) { ClipboardUtil.SetText(text); }
+    public void SetClipboard(string text) {
+      if (!ClipboardUtil.SetText(text)) throw new InvalidOperationException("设置剪贴板失败：剪贴板被其他程序占用或当前不可用。");
+    }
   }
 
   /// <summary>自测用宿主：不碰真实键鼠，只记录动作。</summary>

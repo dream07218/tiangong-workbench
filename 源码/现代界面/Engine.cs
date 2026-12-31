@@ -209,6 +209,7 @@ namespace QmModern {
           if (File.Exists(LegacyPathCfg)) { file = LegacyPathCfg; migratedFile = true; }
           else return;
         }
+        bool recoveredFromBak = false;
         string loadError = null;
         try {
           if (!ParseConfigFile(file)) { loadError = "配置为空或没有可识别字段"; ResetAllForShot(); }
@@ -216,26 +217,34 @@ namespace QmModern {
         catch (Exception ex) { loadError = ex.Message; ResetAllForShot(); }
         if (loadError != null) {
           string bak = file + ".bak";
-          bool recovered = false;
           if (File.Exists(bak)) {
-            try { if (ParseConfigFile(bak)) recovered = true; else ResetAllForShot(); }
+            try { if (ParseConfigFile(bak)) recoveredFromBak = true; else ResetAllForShot(); }
             catch { ResetAllForShot(); }
           }
-          LoadWarning = recovered ? "配置文件损坏，已从备份恢复设置。" : "配置文件读取失败，已使用默认设置。";
+          LoadWarning = recoveredFromBak ? "配置文件损坏，已从备份恢复设置。" : "配置文件读取失败，已使用默认设置。";
         }
         // 旧版默认品牌与年份字样迁移到「天工」；用户自定义的品牌 / 主题 / 色号 / 工具参数原样保留
+        bool migratedUi = false;
         if (UiVersion < 4) {
           if (BrandName == "按键精灵") BrandName = "天工";
           if (BrandMeta.IndexOf("QMACRO", StringComparison.OrdinalIgnoreCase) >= 0 || BrandMeta.IndexOf("2014", StringComparison.Ordinal) >= 0) BrandMeta = "TIANGONG · AUTOMATION SUITE";
           UiVersion = 4;
-          Save();
-        } else if (migratedFile || loadError != null) {
-          Save();
+          migratedUi = true;
+        }
+        if (migratedUi || migratedFile || loadError != null) {
+          // 从完好 .bak 恢复后写回主文件时不能把损坏的主文件轮换进 .bak，否则会摧毁唯一的好备份
+          // （保留现有 .bak，仅原子替换主文件）；若没有可用备份，则把新写好的有效配置同步成 .bak。
+          SaveCore(loadError != null && recoveredFromBak);
+          if (loadError != null && !recoveredFromBak) {
+            try { File.Copy(PathCfg, PathCfg + ".bak", true); } catch { }
+          }
         }
       } catch { LoadWarning = "配置文件读写异常，已使用默认设置。"; }
     }
 
-    public static bool Save() {
+    public static bool Save() { return SaveCore(false); }
+
+    static bool SaveCore(bool keepExistingBackup) {
       if (SuppressSave) { _savePending = false; return true; }
       if (_saveDebounce != null) _saveDebounce.Stop();
       _savePending = false;
@@ -257,7 +266,10 @@ namespace QmModern {
         string tmp = cfg + ".tmp";
         File.WriteAllLines(tmp, lines, new UTF8Encoding(false));
         if (File.Exists(cfg)) {
-          try { File.Replace(tmp, cfg, cfg + ".bak", true); }
+          try {
+            if (keepExistingBackup) File.Replace(tmp, cfg, null, true);
+            else File.Replace(tmp, cfg, cfg + ".bak", true);
+          }
           catch {
             File.Copy(tmp, cfg, true);
             try { File.Delete(tmp); } catch { }
@@ -652,7 +664,12 @@ namespace QmModern {
       } catch (Exception ex) { Program.Log("RulerLoop err: " + ex.Message); }
       if (res != null && res.Copied) {
         Action<string, string, Color, int> n = Notice;
-        if (n != null) n("已复制尺寸", res.Text + " px\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+        if (n != null) {
+          if (res.ClipboardOk)
+            n("已复制尺寸", res.Text + " px\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+          else
+            n("测量完成 · 复制失败", res.Text + " px\r\n复制到剪贴板失败（剪贴板可能被其他程序占用），请重新测量后再右键复制。", Theme.Warn.Color, 3);
+        }
       }
     }
 
@@ -668,7 +685,12 @@ namespace QmModern {
       } catch (Exception ex) { Program.Log("PickerLoop err: " + ex.Message); }
       if (res != null && res.Copied) {
         Action<string, string, Color, int> n = Notice;
-        if (n != null) n("已复制" + res.Kind, res.Message + "\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+        if (n != null) {
+          if (res.ClipboardOk)
+            n("已复制" + res.Kind, res.Message + "\r\n已复制到剪贴板，可直接粘贴。", Theme.Accent.Color, 3);
+          else
+            n("已选取" + res.Kind + " · 复制失败", res.Message + "\r\n复制到剪贴板失败（剪贴板可能被其他程序占用），请重新选取后再复制。", Theme.Warn.Color, 3);
+        }
       }
     }
 

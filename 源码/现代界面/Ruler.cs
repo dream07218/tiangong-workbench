@@ -9,6 +9,7 @@ using System.Windows.Threading;
 namespace QmModern {
   public class RulerResult {
     public bool Copied;
+    public bool ClipboardOk;
     public int W, H;
     public string Text = "";
 
@@ -135,11 +136,10 @@ namespace QmModern {
       MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e) {
         Point p = e.GetPosition(_canvas);
         int x, y;
-        if (!PickerNative.GetCursor(out x, out y)) {
-          try {
-            Point sp = _canvas.PointToScreen(p);
-            x = (int)Math.Round(sp.X); y = (int)Math.Round(sp.Y);
-          } catch { x = (int)Math.Round(p.X); y = (int)Math.Round(p.Y); }
+        if (!TryResolveCursor(p, out x, out y)) {
+          _szMsg("无法读取鼠标物理坐标，请移动鼠标后重试");
+          e.Handled = true;
+          return;
         }
         _startDip = p; _sx = x; _sy = y; _cx = x; _cy = y; _w = 0; _h = 0;
         _dragging = true; _has = false;
@@ -159,11 +159,19 @@ namespace QmModern {
         UpdateInfo();
         e.Handled = true;
       };
+      LostMouseCapture += delegate {
+        if (!_dragging) return;
+        // 拖拽中丢失鼠标捕获（切窗/被抢焦点/远程桌面断开）时复位，避免标尺卡在拖拽态
+        _dragging = false;
+        _has = _w > 0 && _h > 0;
+        UpdateInfo();
+        _szMsg(_has ? "鼠标捕获已丢失，已结束本次拖拽；可重新框选或右键复制当前尺寸" : "鼠标捕获已丢失，请重新拖拽框选");
+      };
       MouseRightButtonDown += delegate (object s, MouseButtonEventArgs e) {
         e.Handled = true;
         if (_has && _w > 0 && _h > 0) {
           RulerResult r = RulerResult.Create(_sx, _sy, _cx, _cy);
-          ClipboardUtil.SetText(r.Text);
+          r.ClipboardOk = ClipboardUtil.SetText(r.Text);
           Result = r;
           Close();
         } else {
@@ -196,17 +204,21 @@ namespace QmModern {
       Canvas.SetTop(_hint, 22);
     }
 
+    bool TryResolveCursor(Point dip, out int x, out int y) {
+      if (PickerNative.GetCursor(out x, out y)) return true;
+      try {
+        Point sp = _canvas.PointToScreen(dip);
+        x = (int)Math.Round(sp.X); y = (int)Math.Round(sp.Y);
+        return true;
+      } catch { x = 0; y = 0; return false; }
+    }
+
     void HandleMove(Point dip) {
       int x, y;
-      if (!PickerNative.GetCursor(out x, out y)) {
-        try {
-          Point sp = _canvas.PointToScreen(dip);
-          x = (int)Math.Round(sp.X);
-          y = (int)Math.Round(sp.Y);
-        } catch {
-          x = (int)Math.Round(dip.X);
-          y = (int)Math.Round(dip.Y);
-        }
+      if (!TryResolveCursor(dip, out x, out y)) {
+        // 两种取坐标方式都失败：保留上次物理坐标，不把 WPF DIP 混入像素计算
+        _pos.Text = "无法读取鼠标位置，已保留上次坐标";
+        return;
       }
       _cx = x; _cy = y;
       if (_dragging) {

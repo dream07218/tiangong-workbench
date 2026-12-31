@@ -8,6 +8,11 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using DrawingBitmap = System.Drawing.Bitmap;
+using DrawingColor = System.Drawing.Color;
+using DrawingGraphics = System.Drawing.Graphics;
+using DrawingRectangle = System.Drawing.Rectangle;
+using DrawingSize = System.Drawing.Size;
 
 namespace QmModern {
   /// <summary>全屏覆盖层窗口的实体像素定位：用 Win32 SetWindowPos 按虚拟屏幕物理像素铺满所有显示器，
@@ -34,7 +39,7 @@ namespace QmModern {
         if (h == IntPtr.Zero) return;
         int x, y, cx, cy;
         if (!GetVirtualRect(out x, out y, out cx, out cy)) return;
-        SetWindowPos(h, new IntPtr(-1), x, y, cx, cy, 0x0040);
+        SetWindowPos(h, new IntPtr(-1), x, y, cx, cy, 0x0040 | 0x0010); // SWP_SHOWWINDOW | SWP_NOACTIVATE
       } catch { }
     }
 
@@ -67,11 +72,52 @@ namespace QmModern {
 
   public class PickResult {
     public bool Copied;
+    public bool ClipboardOk;
     public bool ColorMode;
     public int X, Y, Rgb;
     public string Text = "";
     public string Kind = "";
     public string Message = "";
+  }
+
+  /// <summary>在显示全屏遮罩之前截取的虚拟桌面快照：按物理像素取样，避免半透明遮罩和十字线把颜色压暗。</summary>
+  public sealed class ScreenSnapshot : IDisposable {
+    readonly DrawingBitmap _bmp;
+    public int X { get; private set; }
+    public int Y { get; private set; }
+    public int Width { get { return _bmp != null ? _bmp.Width : 0; } }
+    public int Height { get { return _bmp != null ? _bmp.Height : 0; } }
+
+    ScreenSnapshot(DrawingBitmap bmp, int x, int y) { _bmp = bmp; X = x; Y = y; }
+
+    public static ScreenSnapshot TryCaptureVirtual() {
+      int vx, vy, vcx, vcy;
+      if (!ScreenOverlayNative.GetVirtualRect(out vx, out vy, out vcx, out vcy)) return null;
+      try {
+        DrawingBitmap bmp = new DrawingBitmap(vcx, vcy, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try {
+          using (DrawingGraphics g = DrawingGraphics.FromImage(bmp)) {
+            g.CopyFromScreen(vx, vy, 0, 0, new DrawingSize(vcx, vcy), System.Drawing.CopyPixelOperation.SourceCopy);
+          }
+          return new ScreenSnapshot(bmp, vx, vy);
+        } catch { bmp.Dispose(); return null; }
+      } catch { return null; }
+    }
+
+    public int SampleColor(int x, int y) {
+      if (_bmp == null) return -1;
+      return SampleBitmap(_bmp, X, Y, x, y);
+    }
+
+    public static int SampleBitmap(DrawingBitmap bmp, int originX, int originY, int x, int y) {
+      if (bmp == null) return -1;
+      int px = x - originX, py = y - originY;
+      if (px < 0 || py < 0 || px >= bmp.Width || py >= bmp.Height) return -1;
+      DrawingColor c = bmp.GetPixel(px, py);
+      return (c.R << 16) | (c.G << 8) | c.B;
+    }
+
+    public void Dispose() { try { if (_bmp != null) _bmp.Dispose(); } catch { } }
   }
 
   /// <summary>剪贴板读写：统一在 UI 线程上操作，带重试（剪贴板偶发被其他程序占用）。</summary>
@@ -82,16 +128,17 @@ namespace QmModern {
       return fn();
     }
 
-    public static void SetText(string text) {
+    /// <summary>写入剪贴板；返回 false 表示重试后仍被占用或不可用，调用方必须如实提示，不能假装已复制。</summary>
+    public static bool SetText(string text) {
       try {
-        OnUi<object>(delegate {
+        return OnUi<bool>(delegate {
           for (int i = 0; i < 6; i++) {
-            try { Clipboard.SetText(text ?? ""); return null; }
+            try { Clipboard.SetText(text ?? ""); return true; }
             catch (COMException) { Thread.Sleep(25); }
           }
-          return null;
+          return false;
         });
-      } catch { }
+      } catch { return false; }
     }
 
     public static string GetText() {
@@ -136,6 +183,7 @@ namespace QmModern {
   public class ScreenPickerWindow : Window {
     public PickResult Result = new PickResult();
     readonly Func<bool> _stop;
+    readonly ScreenSnapshot _snapshot;
     Canvas _canvas;
     Line _vLine, _hLine;
     Border _hint, _panel, _swatch;
@@ -145,8 +193,11 @@ namespace QmModern {
 
     static Color AccentColor { get { return Theme.Emphasis.Color; } }
 
-    public ScreenPickerWindow(Func<bool> stop) {
+    public ScreenPickerWindow(Func<bool> stop) : this(stop, null) { }
+
+    public ScreenPickerWindow(Func<bool> stop, ScreenSnapshot snapshot) {
       _stop = stop;
+      _snapshot = snapshot;
       WindowStyle = WindowStyle.None;
       ResizeMode = ResizeMode.NoResize;
       ShowInTaskbar = false;
@@ -249,24 +300,29 @@ namespace QmModern {
       Canvas.SetTop(_hint, 22);
     }
 
+    bool TryResolveCursor(Point dip, out int x, out int y) {
+      if (PickerNative.GetCursor(out x, out y)) return true;
+      try {
+        Point sp = _canvas.PointToScreen(dip);
+        x = (int)Math.Round(sp.X); y = (int)Math.Round(sp.Y);
+        return true;
+      } catch { x = 0; y = 0; return false; }
+    }
+
     void Update(Point dip) {
       int x, y;
-      if (!PickerNative.GetCursor(out x, out y)) {
-        try {
-          Point sp = _canvas.PointToScreen(dip);
-          x = (int)Math.Round(sp.X);
-          y = (int)Math.Round(sp.Y);
-        } catch {
-          x = (int)Math.Round(dip.X);
-          y = (int)Math.Round(dip.Y);
-        }
+      if (!TryResolveCursor(dip, out x, out y)) {
+        // 两种取坐标方式都失败时保留上次采样与物理坐标，绝不把 WPF DIP 当成物理像素混算
+        _coord.Text = "X " + _px + "   Y " + _py + " · 光标读取失败";
+        return;
       }
       UpdateAt(x, y, dip.X, dip.Y);
     }
 
     void UpdateAt(int x, int y, double dipX, double dipY) {
       _px = x; _py = y;
-      _rgbVal = PickerNative.GetColor(x, y);
+      int sampled = _snapshot != null ? _snapshot.SampleColor(x, y) : -1;
+      _rgbVal = sampled >= 0 ? sampled : PickerNative.GetColor(x, y);
       int r = (_rgbVal >> 16) & 255, g = (_rgbVal >> 8) & 255, b = _rgbVal & 255;
 
       _vLine.X1 = dipX; _vLine.X2 = dipX; _vLine.Y1 = 0; _vLine.Y2 = ActualHeight > 0 ? ActualHeight : 1080;
@@ -290,7 +346,7 @@ namespace QmModern {
       Result.Copied = true; Result.ColorMode = false; Result.X = _px; Result.Y = _py; Result.Rgb = _rgbVal;
       Result.Text = _px + ", " + _py; Result.Kind = "坐标";
       Result.Message = "坐标 " + Result.Text;
-      ClipboardUtil.SetText(Result.Text);
+      Result.ClipboardOk = ClipboardUtil.SetText(Result.Text);
       Close();
     }
 
@@ -299,7 +355,7 @@ namespace QmModern {
       Result.Copied = true; Result.ColorMode = true; Result.X = _px; Result.Y = _py; Result.Rgb = _rgbVal;
       Result.Text = "#" + _rgbVal.ToString("X6"); Result.Kind = "颜色";
       Result.Message = "颜色 " + Result.Text + "（RGB " + r + ", " + g + ", " + b + "），坐标 " + _px + ", " + _py;
-      ClipboardUtil.SetText(Result.Text);
+      Result.ClipboardOk = ClipboardUtil.SetText(Result.Text);
       Close();
     }
 
@@ -311,9 +367,13 @@ namespace QmModern {
 
   public static class ScreenPicker {
     public static PickResult Pick(Func<bool> stop) {
-      ScreenPickerWindow w = new ScreenPickerWindow(stop);
-      w.ShowDialog();
-      return w.Result;
+      // 必须在显示半透明全屏遮罩与十字线之前截取桌面快照，取样来自真实桌面像素
+      ScreenSnapshot snap = ScreenSnapshot.TryCaptureVirtual();
+      try {
+        ScreenPickerWindow w = new ScreenPickerWindow(stop, snap);
+        w.ShowDialog();
+        return w.Result;
+      } finally { if (snap != null) snap.Dispose(); }
     }
   }
 }

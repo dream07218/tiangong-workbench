@@ -903,6 +903,175 @@ namespace QmModern {
           "combo=" + (found != null) + " text=" + (found2 != null));
       } catch (Exception ex) { Check("变量面板焦点恢复查找", false, ex.ToString()); }
 
+      // 18.10 取色快照按物理坐标从遮罩前快照取样，颜色不被半透明遮罩压暗
+      try
+      {
+        using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(4, 4, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+        {
+          bmp.SetPixel(2, 3, System.Drawing.Color.FromArgb(0x32, 0xE6, 0x00));
+          int sampled = ScreenSnapshot.SampleBitmap(bmp, 100, 200, 102, 203);
+          int outside = ScreenSnapshot.SampleBitmap(bmp, 100, 200, 99, 203);
+          bool colorOk = sampled == 0x32E600 && outside == -1;
+          Check("取色器快照：按虚拟屏物理坐标取样，底层 0x32E600 不被遮罩压成 0x26B200", colorOk,
+            "sampled=0x" + sampled.ToString("X6") + " outside=" + outside);
+        }
+      } catch (Exception ex) { Check("取色器快照取样", false, ex.ToString()); }
+
+      // 18.11 WaitKey 必须先等启动热键松开，再捕获下一次新按键
+      try
+      {
+        int tick = 0;
+        int got = Win32ScriptHost.WaitForKeyPress(
+          delegate { return false; },
+          delegate (int vk) { if (vk == 120) return tick < 3; if (vk == 122) return tick >= 6; return false; },
+          delegate (int ms) { tick++; });
+        int stopTick = 0;
+        bool stopCaught = false;
+        try
+        {
+          Win32ScriptHost.WaitForKeyPress(
+            delegate { return stopTick > 2; },
+            delegate (int vk) { return false; },
+            delegate (int ms) { stopTick++; });
+        }
+        catch (QStopException) { stopCaught = true; }
+        Check("WaitKey：忽略脚本启动热键自身，等待松开后再返回新按键且响应停止", got == 122 && stopCaught,
+          "got=" + got + " stop=" + stopCaught);
+      } catch (Exception ex) { Check("WaitKey 松键过滤", false, ex.ToString()); }
+
+      // 18.12 命令行未闭合引号必须明确报错而不是误拆参数
+      try
+      {
+        bool unclosed = false; string umsg = "";
+        try { string uf, ua; Win32ScriptHost.SplitCommandLine("\"C:\\foo bar.exe -x", out uf, out ua); }
+        catch (ArgumentException ex) { unclosed = true; umsg = ex.Message; }
+        string f1, a1; Win32ScriptHost.SplitCommandLine("\"C:\\Program Files\\demo.exe\" --x 1", out f1, out a1);
+        bool validOk = f1 == "C:\\Program Files\\demo.exe" && a1 == "--x 1";
+        Check("SplitCommandLine：未闭合引号明确报错，正常引号路径仍正确拆分", unclosed && validOk,
+          "unclosed=" + unclosed + " valid=" + validOk + " msg=" + umsg);
+      } catch (Exception ex) { Check("SplitCommandLine 引号校验", false, ex.ToString()); }
+
+      // 18.13 F8 在 Q 脚本运行期间只停止脚本
+      try
+      {
+        bool ok = MainWindow.F8ShouldOnlyStopScript("qscript") && !MainWindow.F8ShouldOnlyStopScript("clicker");
+        Check("F8 热键：Q 脚本运行时仅停止脚本，不启动上次选中的原生工具", ok, "qscript=" + MainWindow.F8ShouldOnlyStopScript("qscript"));
+      } catch (Exception ex) { Check("F8 脚本停止逻辑", false, ex.ToString()); }
+
+      // 18.14 配置损坏从 .bak 恢复时不得把坏主文件覆盖进好备份
+      try
+      {
+        string oldOverride = Config.OverridePath; bool oldSL = Config.SuppressLoad, oldSS = Config.SuppressSave;
+        string cfg = Path.Combine(_dir, "cfg_recover.ini");
+        string bak = cfg + ".bak";
+        try
+        {
+          try { File.Delete(cfg); } catch { }
+          try { File.Delete(bak); } catch { }
+          Config.OverridePath = cfg; Config.SuppressLoad = false; Config.SuppressSave = false;
+          Config.BrandName = "备份中的品牌"; Config.ThemeName = "light"; Config.UiVersion = 4;
+          Config.Save();
+          File.Copy(cfg, bak, true);
+          File.WriteAllText(cfg, "THIS IS CORRUPT CONFIG !!!", new UTF8Encoding(false));
+          Config.Load();
+          string bakText = File.Exists(bak) ? File.ReadAllText(bak, Encoding.UTF8) : "";
+          bool loadedOk = Config.BrandName == "备份中的品牌" && Config.LoadWarning.IndexOf("备份", StringComparison.Ordinal) >= 0;
+          bool preserved = bakText.IndexOf("备份中的品牌", StringComparison.Ordinal) >= 0 && bakText.IndexOf("CORRUPT", StringComparison.Ordinal) < 0;
+          Check("配置恢复：损坏主文件 + 完好 .bak → 恢复设置并保留好备份不被坏文件覆盖", loadedOk && preserved,
+            "loaded=" + loadedOk + " brand=" + Config.BrandName + " preserved=" + preserved);
+        }
+        finally
+        {
+          Config.OverridePath = oldOverride; Config.SuppressLoad = oldSL; Config.SuppressSave = oldSS;
+          try { File.Delete(cfg); } catch { }
+          try { File.Delete(bak); } catch { }
+        }
+      } catch (Exception ex) { Check("配置备份恢复保护", false, ex.ToString()); }
+
+      // 18.15 重名 UserVar 各自按行独立写回；非法数字默认值被识别
+      try
+      {
+        QScriptDoc d = new QScriptDoc();
+        d.CodeLines.Add("UserVar size=1 \"第一行\"");
+        d.CodeLines.Add("UserVar size=2 \"第二行\"");
+        d.ReparseVars();
+        bool ids = d.Vars.Count == 2 && d.Vars[0].SourceOrdinal == 0 && d.Vars[1].SourceOrdinal == 1
+          && d.FindVarLine(d.Vars[0]) == 0 && d.FindVarLine(d.Vars[1]) == 1;
+        d.Vars[1].NumText = "99";
+        d.WriteVarLine(d.Vars[1]);
+        bool secondOnly = d.CodeLines[0].IndexOf("size=1", StringComparison.Ordinal) >= 0
+          && d.CodeLines[1].IndexOf("size=99", StringComparison.Ordinal) >= 0;
+        d.Vars[0].NumText = "7";
+        d.WriteVarLine(d.Vars[0]);
+        bool firstOnly = d.CodeLines[0].IndexOf("size=7", StringComparison.Ordinal) >= 0
+          && d.CodeLines[1].IndexOf("size=99", StringComparison.Ordinal) >= 0;
+        QScriptDoc dInv = new QScriptDoc();
+        dInv.CodeLines.Add("UserVar count=abc \"坏默认值\"");
+        dInv.ReparseVars();
+        bool invOk = dInv.Vars.Count == 1 && dInv.Vars[0].NumInvalid && dInv.FirstInvalidNumericVar() != null && !QScriptDoc.IsValidNumberText("abc");
+        Check("UserVar 重名：按各自定义行写回不串行，非法数字默认值被标记拦截",
+          ids && secondOnly && firstOnly && invOk,
+          "ids=" + ids + " second=" + secondOnly + " first=" + firstOnly + " inv=" + invOk);
+      } catch (Exception ex) { Check("UserVar 重名与非法默认值", false, ex.ToString()); }
+
+      // 18.16 参数面板重名控件按对象身份定位
+      try
+      {
+        StackPanel vp = new StackPanel();
+        QUserVar v1 = new QUserVar { Name = "x" }; QUserVar v2 = new QUserVar { Name = "x" };
+        StackPanel b1 = new StackPanel(); TextBox t1 = new TextBox(); t1.Tag = v1; b1.Children.Add(t1); vp.Children.Add(b1);
+        StackPanel b2 = new StackPanel(); TextBox t2 = new TextBox(); t2.Tag = v2; b2.Children.Add(t2); vp.Children.Add(b2);
+        bool ok = ReferenceEquals(EditorPage.FindVarControlIn(vp, v1), t1) && ReferenceEquals(EditorPage.FindVarControlIn(vp, v2), t2);
+        Check("变量面板：重名 UserVar 控件按对象身份查找，焦点恢复不串控件", ok, "v1=" + ReferenceEquals(EditorPage.FindVarControlIn(vp, v1), t1) + " v2=" + ReferenceEquals(EditorPage.FindVarControlIn(vp, v2), t2));
+      } catch (Exception ex) { Check("变量面板重名控件定位", false, ex.ToString()); }
+
+      // 18.17 脚本库扫描跳过重解析点并对循环目录去重
+      try
+      {
+        string root = "C:\\fake\\lib";
+        HashSet<string> visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> files = new List<string>();
+        Dictionary<string, string[]> dirs = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+        dirs[root] = new string[] { root + "\\sub", root + "\\junction", root };
+        dirs[root + "\\sub"] = new string[0];
+        ScriptLib.CollectScriptsCore(root, files, 0, visited,
+          delegate (string d) { return d.Equals(root, StringComparison.OrdinalIgnoreCase) ? new string[] { root + "\\a.Q" } : (d.Equals(root + "\\sub", StringComparison.OrdinalIgnoreCase) ? new string[] { root + "\\sub\\b.Q" } : new string[0]); },
+          delegate (string d) { string[] r; return dirs.TryGetValue(d, out r) ? r : new string[0]; },
+          delegate (string d) { return d.EndsWith("junction", StringComparison.OrdinalIgnoreCase) ? FileAttributes.ReparsePoint : FileAttributes.Normal; });
+        bool ok = files.Count == 2 && files.Contains(root + "\\a.Q") && files.Contains(root + "\\sub\\b.Q");
+        Check("脚本库扫描：跳过 junction/重解析点并防循环目录重复/爆栈", ok, "files=" + files.Count);
+      } catch (Exception ex) { Check("脚本库 junction/循环防护", false, ex.ToString()); }
+
+      // 18.18 图标牌弱引用清理：超过旧 512 上限后新图标牌仍可登记并随高对比度刷新
+      try
+      {
+        bool origHc = Theme.IsHighContrast;
+        Theme.IsHighContrast = false;
+        List<Border> stale = new List<Border>();
+        for (int i = 0; i < 600; i++) stale.Add(Ui.Tile("play", Color.FromRgb(231, 183, 92), 24, 12));
+        stale.Clear();
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        Border fresh = Ui.Tile("star", Color.FromRgb(79, 142, 247), 24, 12);
+        Theme.IsHighContrast = true;
+        Ui.RefreshDynamicVisuals();
+        bool hcOk = ReferenceEquals(fresh.Background, Theme.Bg2);
+        Theme.IsHighContrast = false;
+        Ui.RefreshDynamicVisuals();
+        bool backOk = fresh.Background is LinearGradientBrush;
+        Theme.IsHighContrast = origHc;
+        Ui.RefreshDynamicVisuals();
+        Check("图标牌弱引用：清理死引用后新控件仍登记并可刷新", hcOk && backOk,
+          "hc=" + hcOk + " back=" + backOk + " tracked=" + Ui.TileVisualCountForTest);
+      } catch (Exception ex) { Check("图标牌弱引用清理", false, ex.ToString()); }
+
+      // 18.19 界面定制：自动流金默认色号再次应用不会钉成固定色
+      try
+      {
+        bool ok = AppearancePage.IsAutoDefaultHex("#E7B75C") && AppearancePage.IsAutoDefaultHex("#82531a")
+          && AppearancePage.IsAutoDefaultHex("") && !AppearancePage.IsAutoDefaultHex("#4F8EF7");
+        Check("界面定制色号：自动流金默认色（深/浅两套）保持自动适配，自定义色不变", ok, "auto=" + ok);
+      } catch (Exception ex) { Check("界面定制自动色号判断", false, ex.ToString()); }
+
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);
       try { File.WriteAllText(outPath, _r.ToString(), new UTF8Encoding(false)); } catch { }
