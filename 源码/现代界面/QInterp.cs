@@ -728,6 +728,8 @@ namespace QmModern {
     Dictionary<string, int> labels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     int steps;
     int curLine;
+    int callDepth;
+    const int MaxCallDepth = 64;
     Random rnd = new Random();
 
     public int RepeatType = 0;
@@ -738,7 +740,7 @@ namespace QmModern {
 
     public static readonly string[] SupportedCommands = new string[] {
       "If/ElseIf/Else/End If", "For…Next", "Do…Loop", "While…Wend", "Select Case", "Sub/Function/Call/Exit",
-      "Goto/Rem", "Dim", "UserVar", "Delay", "KeyPress/KeyDown/KeyUp", "SayString", "LeftClick/RightClick",
+      "Goto/Rem", "Dim", "UserVar", "Delay", "KeyPress/KeyDown/KeyUp", "SayString", "LeftClick/RightClick/MiddleClick",
       "MoveTo/MoveR/SaveMousePos/RestoreMousePos", "IfColor 条件判断", "MessageBox/TracePrint", "RunApp", "WaitKey",
       "InputBox/CreateObject(\"WScript.Shell\")", "GetScreenResolution", "GetClipboard/SetClipboard", "SetSimMode", "EndScript"
     };
@@ -965,7 +967,7 @@ namespace QmModern {
 
     object InvokeCallable(CallE ce) {
       string up = ce.Name.ToUpperInvariant();
-      if (up == "RUNAPP") { RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(ce.Args[0]))); return 0.0; }
+      if (up == "RUNAPP") { RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(ce.Args[0])), false, 1); return 0.0; }
       if (BuiltinFunctionNames.Contains(up)) return CallBuiltin(up, ce);
       SubDef d;
       if (defs.TryGetValue(ce.Name, out d)) return CallUser(d, ce);
@@ -978,19 +980,25 @@ namespace QmModern {
       if (ce.Args.Count != d.Params.Count) throw new QError(ce.Line, d.Name + " 需要 " + d.Params.Count + " 个参数");
       object[] av = new object[ce.Args.Count];
       for (int i = 0; i < av.Length; i++) av[i] = Eval(ce.Args[i]);
-      Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
-      for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
+      if (callDepth >= MaxCallDepth) throw new QError(ce.Line, "子程序调用层级过深（超过 " + MaxCallDepth + " 层，可能存在无限递归）");
+      callDepth++;
       try {
-        Exec(d.Body);
-      } catch (QExitException ex) {
-        if (ex.Kind != "SUB") throw;
-      } catch (QEndScriptException) { throw; }
-      object ret = null;
-      if (d.IsFunction) { vars.TryGetValue(d.Name, out ret); }
-      // 恢复调用前的变量（子程序局部）
-      vars.Clear();
-      foreach (var kv in saved) vars[kv.Key] = kv.Value;
-      return ret;
+        Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
+        try {
+          Exec(d.Body);
+        } catch (QExitException ex) {
+          if (ex.Kind != "SUB") throw;
+        } catch (QEndScriptException) { throw; }
+        object ret = null;
+        if (d.IsFunction) { vars.TryGetValue(d.Name, out ret); }
+        // 恢复调用前的变量（子程序局部）
+        vars.Clear();
+        foreach (var kv in saved) vars[kv.Key] = kv.Value;
+        return ret;
+      } finally {
+        callDepth--;
+      }
     }
 
     void ExecCommand(string name, List<Expr> args, int line) {
@@ -1003,13 +1011,19 @@ namespace QmModern {
         object[] av = new object[args.Count];
         for (int i = 0; i < args.Count; i++) av[i] = Eval(args[i]);
         if (av.Length != d.Params.Count) throw new QError(line, name + " 需要 " + d.Params.Count + " 个参数");
-        Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
-        try { Exec(d.Body); }
-        catch (QExitException ex) { if (ex.Kind != "SUB") throw; }
-        vars.Clear();
-        foreach (var kv in saved) vars[kv.Key] = kv.Value;
-        return;
+        if (callDepth >= MaxCallDepth) throw new QError(line, "子程序调用层级过深（超过 " + MaxCallDepth + " 层，可能存在无限递归）");
+        callDepth++;
+        try {
+          Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
+          for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
+          try { Exec(d.Body); }
+          catch (QExitException ex) { if (ex.Kind != "SUB") throw; }
+          vars.Clear();
+          foreach (var kv in saved) vars[kv.Key] = kv.Value;
+          return;
+        } finally {
+          callDepth--;
+        }
       }
       throw new QError(line, "未知命令: " + name);
     }
@@ -1071,13 +1085,19 @@ namespace QmModern {
         case "LEFTCLICK": {
           int count = args.Count >= 1 ? (int)Num(Eval(args[0])) : 1;
           if (count < 1) count = 1;
-          host.MouseClick(false, count);
+          host.MouseClick(MouseButtonKind.Left, count);
           return;
         }
-        case "RIGHTCLICK": case "MIDDLECLICK": {
+        case "RIGHTCLICK": {
           int count = args.Count >= 1 ? (int)Num(Eval(args[0])) : 1;
           if (count < 1) count = 1;
-          host.MouseClick(true, count);
+          host.MouseClick(MouseButtonKind.Right, count);
+          return;
+        }
+        case "MIDDLECLICK": {
+          int count = args.Count >= 1 ? (int)Num(Eval(args[0])) : 1;
+          if (count < 1) count = 1;
+          host.MouseClick(MouseButtonKind.Middle, count);
           return;
         }
         case "MOVETO": {
@@ -1105,7 +1125,7 @@ namespace QmModern {
         }
         case "RUNAPP": {
           if (args.Count < 1) throw new QError(line, "RunApp 缺少路径");
-          host.RunCommand(ToStr(Eval(args[0])));
+          host.RunCommand(ToStr(Eval(args[0])), false, 1);
           return;
         }
         case "SETSIMMODE": return;
@@ -1245,7 +1265,7 @@ namespace QmModern {
           } catch (QError) { throw; }
           catch (Exception ex) { throw new QError(ce.Line, "CreateObject 失败: " + ex.Message); }
         }
-        case "RUNAPP": RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(a[0]))); return 0.0;
+        case "RUNAPP": RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(a[0])), false, 1); return 0.0;
         case "GETCLIPBOARD": return host.GetClipboard() ?? "";
         case "SETCLIPBOARD": RequireArgs(ce, 1); host.SetClipboard(ToStr(Eval(a[0]))); return 0.0;
         case "__IFCOLOR": {
@@ -1358,8 +1378,10 @@ namespace QmModern {
         switch (m) {
           case "RUN": {
             if (args.Length < 1) throw new QError(line, "Obj.Run 缺少命令");
-            host.RunCommand(ToStr(args[0]));
-            return 0.0;
+            int style = args.Length > 1 ? (int)Num(args[1]) : 1;
+            bool wait = args.Length > 2 && Truthy(args[2]);
+            int exitCode = host.RunCommand(ToStr(args[0]), wait, style);
+            return (double)exitCode;
           }
           case "POPUP": {
             string text = args.Length > 0 ? ToStr(args[0]) : "";

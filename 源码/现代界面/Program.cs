@@ -37,26 +37,78 @@ namespace QmModern {
       Mutex mtx = null;
       int attempts = elevatedArg ? 40 : 1;
       for (int i = 0; i < attempts; i++) {
-        mtx = new Mutex(true, "TianGongWorkbench_SingleInstance", out created);
+        try {
+          mtx = new Mutex(true, "TianGongWorkbench_SingleInstance", out created);
+        } catch (Exception ex) {
+          Log("Mutex create err: " + ex.Message);
+          mtx = null; created = false;
+          break;
+        }
         if (created) break;
-        mtx.Dispose();
-        Thread.Sleep(250); // 提权重启时等待旧实例退出并释放单实例锁
+        mtx.Dispose(); mtx = null;
+        if (i + 1 < attempts) Thread.Sleep(250); // 提权重启时等待旧实例退出并释放单实例锁
       }
-      if (!created) return;
+      if (!created) {
+        if (!elevatedArg) {
+          // 已有实例在运行：通知它把主窗口带到前台，而不是再开一个窗口
+          SignalExistingInstance();
+        } else {
+          try { MessageBox.Show("未能获取单实例锁：已有一个天工工作台实例正在运行（旧窗口可能尚未退出）。\r\n请关闭旧窗口后再试。", "天工工作台", MessageBoxButton.OK, MessageBoxImage.Warning); } catch { }
+        }
+        return;
+      }
+
+      EventWaitHandle activateEvent = null;
+      try { activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "TianGongWorkbench_Activate"); } catch (Exception ex) { Log("Activate event err: " + ex.Message); }
+
       AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e) { Log("Unhandled: " + e.ExceptionObject); };
       Application app = new Application();
       app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+      int dispatcherErrors = 0;
       app.DispatcherUnhandledException += delegate (object s, DispatcherUnhandledExceptionEventArgs e) {
         Log("DispatcherUnhandled: " + e.Exception);
+        // 记录并提示前几次异常，避免完全静默；不无限弹框，也不让程序直接崩溃
+        if (dispatcherErrors < 3) {
+          dispatcherErrors++;
+          try {
+            MessageBox.Show("程序遇到未处理的错误，已写入日志：\r\n" + e.Exception.Message + "\r\n\r\n日志位置：" + LogPath, "天工工作台", MessageBoxButton.OK, MessageBoxImage.Error);
+          } catch { }
+        }
         e.Handled = true;
       };
       Theme.Init();
       MainWindow win = new MainWindow();
       app.MainWindow = win;
       win.Show();
+      if (activateEvent != null) {
+        Thread listener = new Thread(delegate () {
+          try {
+            while (true) {
+              activateEvent.WaitOne();
+              try { app.Dispatcher.BeginInvoke(new Action(delegate { win.ActivateExistingInstance(); })); } catch { }
+            }
+          } catch { }
+        });
+        listener.IsBackground = true; listener.Name = "instance-activate"; listener.Start();
+      }
       Log("app run");
       app.Run();
       GC.KeepAlive(mtx);
+      GC.KeepAlive(activateEvent);
+    }
+
+    /// <summary>唤醒已运行实例（等它创建好命名事件后再发信号，最多重试约 1.5 秒）。</summary>
+    static void SignalExistingInstance() {
+      for (int i = 0; i < 15; i++) {
+        try {
+          using (EventWaitHandle ev = EventWaitHandle.OpenExisting("TianGongWorkbench_Activate")) {
+            ev.Set();
+            return;
+          }
+        } catch (WaitHandleCannotBeOpenedException) {
+          Thread.Sleep(100);
+        } catch { return; }
+      }
     }
 
     static readonly object LogLock = new object();

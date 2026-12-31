@@ -18,18 +18,18 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.1 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.2 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.1 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.2 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.1.1.0")]
-[assembly: AssemblyFileVersion("4.1.1.0")]
-[assembly: AssemblyInformationalVersion("4.1.1")]
+[assembly: AssemblyVersion("4.1.2.0")]
+[assembly: AssemblyFileVersion("4.1.2.0")]
+[assembly: AssemblyInformationalVersion("4.1.2")]
 
 namespace TianGongSetup
 {
@@ -74,7 +74,7 @@ namespace TianGongSetup
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.1.1";
+    public const string AppVersion = "4.1.2";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";

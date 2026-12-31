@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -155,6 +156,15 @@ namespace QmModern {
       row.MouseEnter += delegate { if (!IsRunning(it.Name)) row.Background = Theme.Bg2; };
       row.MouseLeave += delegate { if (!IsRunning(it.Name)) row.Background = Theme.Bg1; };
       row.MouseLeftButtonDown += delegate { _win.ShowEditor(it); };
+      // 键盘/无障碍：整行可聚焦、Enter/Space 打开编辑器、读屏可读名称、焦点有明显描边
+      row.Focusable = true;
+      KeyboardNavigation.SetIsTabStop(row, true);
+      AutomationProperties.SetName(row, "编辑脚本 " + it.Name);
+      row.KeyDown += delegate (object s, KeyEventArgs e) {
+        if (e.Key == Key.Enter || e.Key == Key.Space) { _win.ShowEditor(it); e.Handled = true; }
+      };
+      row.GotKeyboardFocus += delegate { row.BorderBrush = Theme.Accent; };
+      row.LostKeyboardFocus += delegate { row.BorderBrush = IsRunning(it.Name) ? Theme.Accent : Theme.Border1; };
       return row;
     }
 
@@ -300,7 +310,10 @@ namespace QmModern {
       stack.Children.Add(card3);
 
       // 数据
-      Border card4 = Card("数据与目录", "主题与工具参数保存在 %APPDATA%\\TianGong\\config.ini；脚本库位于程序目录下的「脚本库」文件夹。");
+      string dataDesc = _win.UsingUserScriptDir
+        ? "主题与工具参数保存在 %APPDATA%\\TianGong\\config.ini；当前安装目录不可写（常见于全用户安装到 Program Files），用户脚本库位于 %LOCALAPPDATA%\\TianGong\\脚本库，首次启动已从内置脚本复制模板（不覆盖已有脚本）。"
+        : "主题与工具参数保存在 %APPDATA%\\TianGong\\config.ini；脚本库位于程序目录下的「脚本库」文件夹。";
+      Border card4 = Card("数据与目录", dataDesc);
       StackPanel data = new StackPanel(); data.Orientation = Orientation.Horizontal;
       data.Children.Add(Ui.SubtleBtn("打开程序目录", delegate { _win.OpenFolder(); }));
       Button od2 = Ui.Small(Ui.SubtleBtn("打开脚本目录", delegate { _win.OpenScriptFolder(); }), 13, new Thickness(14, 8, 14, 8));
@@ -442,7 +455,7 @@ namespace QmModern {
       } catch { }
       _stats.Text = "· 内置 Q 语言解释器：就绪（" + QInterpreter.SupportedCommands.Length + " 类指令可用）\n" +
         "· 原生工具：" + Tools.All.Length + " 个（连点器 / 翻页 / 连发 / 防休眠 / 番茄钟 / 锁屏 / 宏录制 / 取色器 / 防挂机 / 标尺）\n" +
-        "· 脚本库：" + total + " 个脚本" + (enabled > 0 ? "，其中 " + enabled + " 个已启用启动热键" : "");
+        "· 脚本库：" + total + " 个脚本" + (enabled > 0 ? "，其中 " + enabled + " 个已启用启动热键" : "") + (_win.UsingUserScriptDir ? "（当前用户脚本目录）" : "");
       _stats.Foreground = Theme.Text1;
     }
 

@@ -61,9 +61,13 @@ namespace QmModern {
       SendInput(2, a, InputSize);
     }
 
-    public static void TapMouse(bool right) {
-      uint down = right ? 0x0008u : 0x0002u;
-      uint up = right ? 0x0010u : 0x0004u;
+    public static void TapMouse(MouseButtonKind button) {
+      uint down, up;
+      switch (button) {
+        case MouseButtonKind.Right: down = 0x0008u; up = 0x0010u; break;
+        case MouseButtonKind.Middle: down = 0x0020u; up = 0x0040u; break;
+        default: down = 0x0002u; up = 0x0004u; break;
+      }
       INPUT[] a = new INPUT[2];
       a[0].type = 0; a[0].U.mi.dwFlags = down;
       a[1].type = 0; a[1].U.mi.dwFlags = up;
@@ -249,6 +253,7 @@ namespace QmModern {
     public static string RecorderDir = "";
 
     static int _gen = 0;
+    static int _scriptSeq = 0;                      // 最近一次启动的脚本序号：旧脚本结束后不得覆盖新脚本的状态
     static volatile bool _stop = false;
     static Thread _thread;
     static long _deadline;                          // DateTime.UtcNow.Ticks
@@ -298,16 +303,17 @@ namespace QmModern {
     /// <summary>用内置 Q 语言解释器运行脚本（后台线程）。</summary>
     public static void StartScript(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName) {
       StopAll();
+      // 先推进脚本序号，旧脚本线程即使刚好结束也不能覆盖本次启动的状态
+      int seq = Interlocked.Increment(ref _scriptSeq);
       int g = Interlocked.Increment(ref _gen);
       _stop = false;
       ActiveKind = "script"; ActiveScriptName = name; ActiveScriptStopKey = stopKeyName ?? "";
       ActiveId = "qscript"; Phase = "running"; RunDesc = "";
       LastScriptName = name; LastScriptResult = ""; LastScriptOk = true;
-      Thread t = new Thread(delegate () {
-        Native.timeBeginPeriod(1);
+      Thread t = new Thread(delegate () {        Native.timeBeginPeriod(1);
         string result = "执行完成"; bool ok = true;
         try {
-          Win32ScriptHost host = new Win32ScriptHost(delegate { return _stop; });
+          Win32ScriptHost host = new Win32ScriptHost(delegate { return Stop(g); });
           host.ScriptDirectory = scriptDir ?? "";
           QInterpreter it = new QInterpreter(code, host);
           it.RepeatType = repeatType; it.RepeatNumber = repeatNumber;
@@ -321,6 +327,10 @@ namespace QmModern {
         if (Volatile.Read(ref _gen) == g) {
           ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
           ActiveId = null; Phase = ""; RunDesc = "";
+        }
+        // 仅当它仍是最新一次脚本运行时才发布结果：可能已被 StopAll 停止（_gen 已推进，结果仍需显示），
+        // 但若已经启动了新脚本（_scriptSeq 已推进）则不能覆盖新脚本的状态。
+        if (Volatile.Read(ref _scriptSeq) == seq) {
           LastScriptResult = result; LastScriptOk = ok; LastScriptName = name;
           Raise();
           try {
@@ -328,7 +338,7 @@ namespace QmModern {
             if (d != null) d.BeginInvoke(new Action(delegate { if (ScriptDone != null) ScriptDone(name, result, ok); }));
           } catch { }
         }
-      });
+      }, 4 * 1024 * 1024);
       t.IsBackground = true; t.Name = "qscript";
       _thread = t;
       t.Start();
@@ -369,15 +379,30 @@ namespace QmModern {
       Program.Log("Engine.Start " + id);
     }
 
+    /// <summary>当前代次是否应立即停止：显式停止，或已启动新一代工具（旧线程即使遇到 _stop 复位也不能复活）。</summary>
+    public static bool Stop(int g) {
+      return _stop || Volatile.Read(ref _gen) != g;
+    }
+
+    static bool IsUiThread() {
+      try { return Application.Current != null && Application.Current.Dispatcher.CheckAccess(); }
+      catch { return false; }
+    }
+
     public static void StopAll() {
-      if (ActiveId != null) Program.Log("Engine.StopAll (was " + ActiveId + ")");
+      string was = ActiveId;
+      if (was != null) Program.Log("Engine.StopAll (was " + was + ")");
+      // 先推进代次：所有旧线程立即失效，随后即使 _stop 被下一代复位也不会继续跑
+      Interlocked.Increment(ref _gen);
       _stop = true;
       Thread t = _thread;
-      // 取色器 / 标尺在 UI 线程上弹模态覆盖层，后台线程正等 UI 消息循环，不能久等
-      int joinMs = (ActiveId == "picker" || ActiveId == "ruler") ? 120 : 800;
-      if (t != null && t != Thread.CurrentThread) { try { t.Join(joinMs); } catch { } }
       _thread = null;
-      Interlocked.Increment(ref _gen);
+      // 关闭脚本线程可能正卡着的模态对话框（MessageBox/InputBox/Popup）
+      try { QDialogs.CloseScriptDialogs(); } catch { }
+      // 取色器 / 标尺在 UI 线程上弹模态覆盖层，后台线程正等 UI 消息循环；UI 线程上停止时不能 Join（会卡界面甚至死锁）
+      if (t != null && t != Thread.CurrentThread && !IsUiThread()) {
+        try { t.Join(120); } catch { }
+      }
       bool had = ActiveId != null;
       ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
       ActiveId = null; Phase = ""; RunDesc = "";
@@ -388,16 +413,16 @@ namespace QmModern {
       Native.timeBeginPeriod(1);
       try {
         switch (id) {
-          case "clicker": ClickerLoop(); break;
-          case "pager": PagerLoop(); break;
-          case "lock": LockLoop(); break;
-          case "repeat": RepeatLoop(); break;
-          case "nosleep": NoSleepLoop(); break;
-          case "pomodoro": PomodoroLoop(); break;
-          case "recorder": RecorderLoop(); break;
-          case "picker": PickerLoop(); break;
-          case "jiggle": JiggleLoop(); break;
-          case "ruler": RulerLoop(); break;
+          case "clicker": ClickerLoop(g); break;
+          case "pager": PagerLoop(g); break;
+          case "lock": LockLoop(g); break;
+          case "repeat": RepeatLoop(g); break;
+          case "nosleep": NoSleepLoop(g); break;
+          case "pomodoro": PomodoroLoop(g); break;
+          case "recorder": RecorderLoop(g); break;
+          case "picker": PickerLoop(g); break;
+          case "jiggle": JiggleLoop(g); break;
+          case "ruler": RulerLoop(g); break;
         }
       } finally {
         Native.timeEndPeriod(1);
@@ -408,27 +433,27 @@ namespace QmModern {
       }
     }
 
-    static bool Countdown() {
+    static bool Countdown(int g) {
       long dl = Interlocked.Read(ref _deadline);
-      while (!_stop && DateTime.UtcNow.Ticks < dl) Thread.Sleep(15);
-      if (_stop) return false;
+      while (!Stop(g) && DateTime.UtcNow.Ticks < dl) Thread.Sleep(15);
+      if (Stop(g)) return false;
       Phase = "running";
       Raise();
       return true;
     }
 
-    static void ClickerLoop() {
-      if (!Countdown()) return;
-      bool right = Config.ClickerBtn == 1;
+    static void ClickerLoop(int g) {
+      if (!Countdown(g)) return;
+      MouseButtonKind button = Config.ClickerBtn == 1 ? MouseButtonKind.Right : MouseButtonKind.Left;
       int interval = Math.Max(5, Config.ClickerMs);
       Stopwatch sw = Stopwatch.StartNew();
       double next = 0;
-      while (!_stop) {
-        Native.TapMouse(right);
+      while (!Stop(g)) {
+        Native.TapMouse(button);
         next += interval;
         double wait = next - sw.Elapsed.TotalMilliseconds;
         if (wait < 0) { next = sw.Elapsed.TotalMilliseconds; wait = 0; }
-        while (!_stop && wait > 0) {
+        while (!Stop(g) && wait > 0) {
           int sl = wait > 4 ? 4 : (int)Math.Ceiling(wait);
           Thread.Sleep(sl);
           wait = next - sw.Elapsed.TotalMilliseconds;
@@ -436,18 +461,18 @@ namespace QmModern {
       }
     }
 
-    static void PagerLoop() {
-      if (!Countdown()) return;
+    static void PagerLoop(int g) {
+      if (!Countdown(g)) return;
       int vk = Config.PagerKey;
       int interval = Math.Max(1, Config.PagerSec) * 1000;
       Stopwatch sw = Stopwatch.StartNew();
       double next = 0;
-      while (!_stop) {
+      while (!Stop(g)) {
         Native.TapKey(vk);
         next += interval;
         double wait = next - sw.Elapsed.TotalMilliseconds;
         if (wait < 0) { next = sw.Elapsed.TotalMilliseconds; wait = 0; }
-        while (!_stop && wait > 0) {
+        while (!Stop(g) && wait > 0) {
           int sl = wait > 50 ? 50 : (int)Math.Ceiling(wait);
           Thread.Sleep(sl);
           wait = next - sw.Elapsed.TotalMilliseconds;
@@ -455,17 +480,17 @@ namespace QmModern {
       }
     }
 
-    static void LockLoop() {
-      if (!Countdown()) return;
+    static void LockLoop(int g) {
+      if (!Countdown(g)) return;
       Native.LockWorkStation();
     }
 
-    static void RepeatLoop() {
+    static void RepeatLoop(int g) {
       int vk = Config.RepeatKey;
       int interval = Math.Max(10, Config.RepeatMs);
       Stopwatch sw = Stopwatch.StartNew();
       double last = -100000;
-      while (!_stop) {
+      while (!Stop(g)) {
         bool down = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
         if (down && sw.Elapsed.TotalMilliseconds - last >= interval) {
           Native.TapKey(vk);
@@ -475,22 +500,22 @@ namespace QmModern {
       }
     }
 
-    static void NoSleepLoop() {
-      while (!_stop) {
+    static void NoSleepLoop(int g) {
+      while (!Stop(g)) {
         Native.SetThreadExecutionState(0x80000000u | 0x00000001u | 0x00000002u);
-        for (int i = 0; i < 60 && !_stop; i++) Thread.Sleep(500);
+        for (int i = 0; i < 60 && !Stop(g); i++) Thread.Sleep(500);
       }
       Native.SetThreadExecutionState(0x80000000u);
     }
 
-    static void PomodoroLoop() {
+    static void PomodoroLoop(int g) {
       int workMin = Math.Max(1, Config.PomoWork);
       int breakMin = Math.Max(1, Config.PomoBreak);
       bool isWork = true;
       Phase = "work";
       Interlocked.Exchange(ref _deadline, DateTime.UtcNow.AddMinutes(workMin).Ticks);
       Raise();
-      while (!_stop) {
+      while (!Stop(g)) {
         if (DateTime.UtcNow.Ticks >= Interlocked.Read(ref _deadline)) {
           Action<string, string, Color, int> n = Notice;
           if (isWork) {
@@ -510,11 +535,11 @@ namespace QmModern {
       }
     }
 
-    static void JiggleLoop() {
+    static void JiggleLoop(int g) {
       int interval = Math.Max(10, Config.JiggleSec) * 1000;
       Stopwatch sw = Stopwatch.StartNew();
       double next = interval;
-      while (!_stop) {
+      while (!Stop(g)) {
         double wait = next - sw.Elapsed.TotalMilliseconds;
         if (wait > 0) {
           Thread.Sleep(wait > 100 ? 100 : (int)Math.Ceiling(wait));
@@ -535,12 +560,12 @@ namespace QmModern {
       }
     }
 
-    static void RulerLoop() {
+    static void RulerLoop(int g) {
       RulerResult res = null;
       try {
         Application app = Application.Current;
         if (app != null) {
-          Func<RulerResult> fn = delegate { return ScreenRuler.Measure(delegate { return _stop; }); };
+          Func<RulerResult> fn = delegate { return ScreenRuler.Measure(delegate { return Stop(g); }); };
           object o = app.Dispatcher.Invoke((Delegate)fn);
           res = o as RulerResult;
         }
@@ -551,12 +576,12 @@ namespace QmModern {
       }
     }
 
-    static void PickerLoop() {
+    static void PickerLoop(int g) {
       PickResult res = null;
       try {
         Application app = Application.Current;
         if (app != null) {
-          Func<PickResult> fn = delegate { return ScreenPicker.Pick(delegate { return _stop; }); };
+          Func<PickResult> fn = delegate { return ScreenPicker.Pick(delegate { return Stop(g); }); };
           object o = app.Dispatcher.Invoke((Delegate)fn);
           res = o as PickResult;
         }
@@ -567,7 +592,7 @@ namespace QmModern {
       }
     }
 
-    static void RecorderLoop() {
+    static void RecorderLoop(int g) {
       PendingRecorderEmpty = null;
       PendingRecorderPath = null;
       MacroSession sess = new MacroSession();
@@ -576,7 +601,7 @@ namespace QmModern {
       bool prevL = (Native.GetAsyncKeyState(1) & 0x8000) != 0;
       bool prevR = (Native.GetAsyncKeyState(2) & 0x8000) != 0;
       try {
-        while (!_stop) {
+        while (!Stop(g)) {
           for (int vk = 7; vk < 255; vk++) {
             if (vk >= 160 && vk <= 165) continue;                  // 左右修饰键统一由 16/17/18 记录，避免重复
             bool down = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;

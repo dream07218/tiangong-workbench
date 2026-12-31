@@ -35,9 +35,17 @@ namespace QmModern {
         if (!File.Exists(p)) return true;
         long ticks;
         if (!long.TryParse(File.ReadAllText(p).Trim(), out ticks)) return true;
-        DateTime last = new DateTime(ticks, DateTimeKind.Utc);
-        return DateTime.UtcNow - last >= AutoCheckInterval;
+        return IsAutoCheckDue(ticks, DateTime.UtcNow);
       } catch { return true; }
+    }
+
+    /// <summary>上次成功检查时间戳是否已过期；未来时间戳（时钟回拨/损坏）视为无效，立即允许检查。</summary>
+    public static bool IsAutoCheckDue(long lastUtcTicks, DateTime nowUtc) {
+      if (lastUtcTicks <= 0) return true;
+      DateTime last;
+      try { last = new DateTime(lastUtcTicks, DateTimeKind.Utc); } catch { return true; }
+      if (last > nowUtc.AddMinutes(5)) return true;
+      return nowUtc - last >= AutoCheckInterval;
     }
 
     public static void MarkAutoCheck() {

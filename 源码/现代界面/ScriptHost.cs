@@ -9,9 +9,15 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace QmModern {
+
+  public enum MouseButtonKind { Left = 0, Right = 1, Middle = 2 }
+
+  /// <summary>对话框按钮返回值；数值与 WshShell.Popup 的返回码保持一致。</summary>
+  public enum DialogResultCode { None = 0, Ok = 1, Cancel = 2, Abort = 3, Retry = 4, Ignore = 5, Yes = 6, No = 7 }
 
   public interface IScriptHost {
     bool StopRequested();
@@ -20,7 +26,7 @@ namespace QmModern {
     void KeyDown(int vk);
     void KeyUp(int vk);
     void SayString(string text);
-    void MouseClick(bool right, int count);
+    void MouseClick(MouseButtonKind button, int count);
     void MouseMoveTo(int x, int y);
     void MouseMoveRel(int dx, int dy);
     void SaveMousePos();
@@ -31,7 +37,7 @@ namespace QmModern {
     void ShowMessage(string text);
     string InputBox(string prompt, string title, string def);
     int Popup(string text, int seconds, string title, int type);
-    void RunCommand(string cmd);
+    int RunCommand(string cmd, bool wait, int windowStyle);
     string RegRead(string path);
     void RegWrite(string path, string value);
     string GetPluginDir(int which);
@@ -105,10 +111,10 @@ namespace QmModern {
       }
     }
 
-    public void MouseClick(bool right, int count) {
+    public void MouseClick(MouseButtonKind button, int count) {
       for (int i = 0; i < count; i++) {
         if (StopRequested()) throw new QStopException();
-        Native.TapMouse(right);
+        Native.TapMouse(button);
         if (count > 1) Thread.Sleep(28);
       }
     }
@@ -121,7 +127,6 @@ namespace QmModern {
     }
 
     public void SaveMousePos() { Win.POINT p; Win.GetCursorPos(out p); savedX = p.X; savedY = p.Y; }
-
     public void RestoreMousePos() { if (savedX >= 0) Win.SetCursorPos(savedX, savedY); }
 
     public void GetCursorPos(out int x, out int y) { Win.POINT p; Win.GetCursorPos(out p); x = p.X; y = p.Y; }
@@ -147,60 +152,120 @@ namespace QmModern {
       }
     }
 
-    public void ShowMessage(string text) { QDialogs.Message(text); }
-    public string InputBox(string prompt, string title, string def) { return QDialogs.Input(title, prompt, def); }
-    public int Popup(string text, int seconds, string title, int type) { return QDialogs.Popup(title, text, type); }
+    public void ShowMessage(string text) { QDialogs.Message(text, StopRequested); }
+    public string InputBox(string prompt, string title, string def) { return QDialogs.Input(title, prompt, def, StopRequested); }
+    public int Popup(string text, int seconds, string title, int type) { return QDialogs.Popup(title, text, seconds, type, StopRequested); }
 
-    public void RunCommand(string cmd) {
+    public int RunCommand(string cmd, bool wait, int windowStyle) {
+      if (string.IsNullOrWhiteSpace(cmd)) throw new InvalidOperationException("启动程序失败：命令为空。");
+      string file, args;
+      SplitCommandLine(cmd.Trim(), out file, out args);
+      if (file.Length == 0) throw new InvalidOperationException("启动程序失败：命令为空。");
+      ProcessStartInfo psi = new ProcessStartInfo();
+      psi.FileName = file;
+      psi.Arguments = args;
+      psi.UseShellExecute = true;
+      psi.WindowStyle = MapWindowStyle(windowStyle);
       try {
-        ProcessStartInfo psi = new ProcessStartInfo();
-        psi.FileName = "cmd.exe";
-        psi.Arguments = "/c start \"\" " + cmd;
-        psi.WindowStyle = ProcessWindowStyle.Hidden;
-        psi.CreateNoWindow = true;
-        psi.UseShellExecute = false;
-        Process.Start(psi);
-      } catch (Exception ex) { Program.Log("Q RunCommand fail: " + ex.Message); }
+        Process p = Process.Start(psi);
+        if (p == null) return 0;
+        if (!wait) return 0;
+        while (!p.WaitForExit(100)) {
+          if (StopRequested()) throw new QStopException();
+        }
+        return p.ExitCode;
+      } catch (QStopException) { throw; }
+      catch (Exception ex) {
+        Program.Log("Q RunCommand fail: " + ex.Message);
+        throw new InvalidOperationException("启动程序失败：" + ex.Message);
+      }
+    }
+
+    public static ProcessWindowStyle MapWindowStyle(int style) {
+      switch (style) {
+        case 0: return ProcessWindowStyle.Hidden;
+        case 2: case 6: return ProcessWindowStyle.Minimized;
+        case 3: return ProcessWindowStyle.Maximized;
+        default: return ProcessWindowStyle.Normal;
+      }
+    }
+
+    public static void SplitCommandLine(string text, out string file, out string args) {
+      file = ""; args = "";
+      if (text.Length == 0) return;
+      if (text[0] == '"') {
+        int end = text.IndexOf('"', 1);
+        if (end > 1) {
+          file = text.Substring(1, end - 1);
+          args = text.Substring(end + 1).TrimStart();
+          return;
+        }
+      }
+      if (text.IndexOf(' ') < 0 && text.IndexOf('\t') < 0) { file = text; return; }
+      try { if (File.Exists(text)) { file = text; return; } } catch { }
+      int sp = text.IndexOfAny(new char[] { ' ', '\t' });
+      file = text.Substring(0, sp);
+      args = text.Substring(sp + 1).TrimStart();
     }
 
     public string RegRead(string path) {
       try {
+        if (string.IsNullOrEmpty(path)) return "";
         int slash = path.LastIndexOf('\\');
         if (slash <= 0) return "";
         string keyPath = path.Substring(0, slash);
         string valName = path.Substring(slash + 1);
-        using (RegistryKey rk = OpenRegKey(keyPath)) {
-          if (rk == null) return "";
-          object v = rk.GetValue(valName);
-          return v == null ? "" : v.ToString();
+        string sub;
+        using (RegistryKey baseKey = OpenRegBase(keyPath, out sub)) {
+          if (baseKey == null) return "";
+          using (RegistryKey rk = baseKey.OpenSubKey(sub, false)) {
+            if (rk == null) return "";
+            object v = rk.GetValue(valName);
+            return v == null ? "" : v.ToString();
+          }
         }
-      } catch { return ""; }
+      } catch (Exception ex) { Program.Log("Q RegRead fail: " + ex.Message); return ""; }
     }
 
     public void RegWrite(string path, string value) {
       try {
+        if (string.IsNullOrEmpty(path)) throw new ArgumentException("注册表路径为空");
         int slash = path.LastIndexOf('\\');
-        if (slash <= 0) return;
+        if (slash <= 0) throw new ArgumentException("注册表路径缺少键名: " + path);
         string keyPath = path.Substring(0, slash);
         string valName = path.Substring(slash + 1);
-        using (RegistryKey rk = OpenRegKey(keyPath)) {
-          if (rk != null) rk.SetValue(valName, value);
+        string sub;
+        using (RegistryKey baseKey = OpenRegBase(keyPath, out sub)) {
+          if (baseKey == null) throw new InvalidOperationException("不支持的注册表根键: " + keyPath);
+          using (RegistryKey rk = baseKey.CreateSubKey(sub)) {
+            if (rk == null) throw new InvalidOperationException("无法创建或打开注册表键: " + keyPath);
+            rk.SetValue(valName, value ?? "");
+          }
         }
-      } catch { }
+      } catch (Exception ex) {
+        Program.Log("Q RegWrite fail: " + ex.Message);
+        throw new InvalidOperationException("写入注册表失败：" + ex.Message);
+      }
     }
 
-    static RegistryKey OpenRegKey(string keyPath) {
-      string[] roots = new string[] { "HKEY_LOCAL_MACHINE", "HKLM", "HKEY_CURRENT_USER", "HKCU", "HKEY_CLASSES_ROOT", "HKCR" };
-      RegistryHive hive = RegistryHive.CurrentUser; string sub = keyPath;
-      if (keyPath.StartsWith("HKLM", StringComparison.OrdinalIgnoreCase) || keyPath.StartsWith("HKEY_LOCAL_MACHINE", StringComparison.OrdinalIgnoreCase)) {
-        hive = RegistryHive.LocalMachine; sub = keyPath.Substring(keyPath.IndexOf('\\') + 1);
-      } else if (keyPath.StartsWith("HKCR", StringComparison.OrdinalIgnoreCase) || keyPath.StartsWith("HKEY_CLASSES_ROOT", StringComparison.OrdinalIgnoreCase)) {
-        hive = RegistryHive.ClassesRoot; sub = keyPath.Substring(keyPath.IndexOf('\\') + 1);
-      } else if (keyPath.StartsWith("HKCU", StringComparison.OrdinalIgnoreCase) || keyPath.StartsWith("HKEY_CURRENT_USER", StringComparison.OrdinalIgnoreCase)) {
-        hive = RegistryHive.CurrentUser; sub = keyPath.Substring(keyPath.IndexOf('\\') + 1);
-      }
-      RegistryKey baseKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default);
-      return baseKey.OpenSubKey(sub, true);
+    static RegistryKey OpenRegBase(string keyPath, out string sub) {
+      sub = "";
+      if (string.IsNullOrEmpty(keyPath)) return null;
+      RegistryHive hive;
+      if (StartsRegRoot(keyPath, "HKLM", "HKEY_LOCAL_MACHINE")) hive = RegistryHive.LocalMachine;
+      else if (StartsRegRoot(keyPath, "HKCR", "HKEY_CLASSES_ROOT")) hive = RegistryHive.ClassesRoot;
+      else if (StartsRegRoot(keyPath, "HKCU", "HKEY_CURRENT_USER")) hive = RegistryHive.CurrentUser;
+      else return null;
+      int slash = keyPath.IndexOf('\\');
+      sub = slash >= 0 ? keyPath.Substring(slash + 1) : "";
+      return RegistryKey.OpenBaseKey(hive, RegistryView.Default);
+    }
+
+    static bool StartsRegRoot(string path, string shortName, string longName) {
+      return path.Equals(shortName, StringComparison.OrdinalIgnoreCase)
+        || path.Equals(longName, StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith(shortName + "\\", StringComparison.OrdinalIgnoreCase)
+        || path.StartsWith(longName + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
     public string GetPluginDir(int which) {
@@ -233,6 +298,9 @@ namespace QmModern {
     public int PopupResult = 6;
     public int WaitKeyVk = 13;
     public string MockDir = @"C:\mock\QMScript";
+    public int RunExitCode = 0;
+    public bool LastRunWait = false;
+    public int LastRunStyle = 1;
     int sx = 100, sy = 100;
 
     public bool StopRequested() { return false; }
@@ -241,7 +309,10 @@ namespace QmModern {
     public void KeyDown(int vk) { Acts.Add("KeyDown:" + vk); }
     public void KeyUp(int vk) { Acts.Add("KeyUp:" + vk); }
     public void SayString(string text) { Acts.Add("Say:" + text); }
-    public void MouseClick(bool right, int count) { Acts.Add((right ? "RightClick:" : "LeftClick:") + count); }
+    public void MouseClick(MouseButtonKind button, int count) {
+      string k = button == MouseButtonKind.Right ? "RightClick:" : (button == MouseButtonKind.Middle ? "MiddleClick:" : "LeftClick:");
+      Acts.Add(k + count);
+    }
     public void MouseMoveTo(int x, int y) { sx = x; sy = y; Acts.Add("MoveTo:" + x + "," + y); }
     public void MouseMoveRel(int dx, int dy) { sx += dx; sy += dy; Acts.Add("MoveR:" + dx + "," + dy); }
     public void SaveMousePos() { Acts.Add("SaveMousePos"); }
@@ -256,7 +327,11 @@ namespace QmModern {
       return "";
     }
     public int Popup(string text, int seconds, string title, int type) { Acts.Add("Popup:" + text); return PopupResult; }
-    public void RunCommand(string cmd) { Acts.Add("Run:" + cmd); }
+    public int RunCommand(string cmd, bool wait, int windowStyle) {
+      Acts.Add("Run:" + cmd);
+      LastRunWait = wait; LastRunStyle = windowStyle;
+      return wait ? RunExitCode : 0;
+    }
     public string RegRead(string path) { Acts.Add("RegRead:" + path); return ""; }
     public void RegWrite(string path, string value) { Acts.Add("RegWrite:" + path + "=" + value); }
     public string GetPluginDir(int which) { return MockDir; }
@@ -268,13 +343,30 @@ namespace QmModern {
     public void SetClipboard(string text) { ClipboardText = text ?? ""; Acts.Add("SetClipboard:" + ClipboardText); }
   }
 
-  /// <summary>现代风格的阻塞对话框（MessageBox / InputBox / WshShell.Popup）。</summary>
+  public class DialogButtonSpec {
+    public string Text;
+    public DialogResultCode Code;
+    public bool Primary;
+    public DialogButtonSpec(string text, DialogResultCode code, bool primary) {
+      Text = text; Code = code; Primary = primary;
+    }
+  }
+
+  /// <summary>现代风格的阻塞对话框（MessageBox / InputBox / WshShell.Popup / 确认框）。</summary>
   public class DialogWindow : Window {
     public string InputText = "";
-    public int Choice = 0; // 1=确定 2=是 3=否
+    public DialogResultCode Choice = DialogResultCode.None;
+    public bool TimedOut = false;
     TextBox _box;
+    DialogResultCode _primaryChoice;
+    DispatcherTimer _timer;
 
-    public DialogWindow(string title, string message, bool askYesNo, bool withInput, string defaultInput, string yesText, string noText, string cancelText) {
+    /// <summary>对话框主按钮（回车/点击主按钮）的返回值：是/否确认类为 Yes，其余为 Ok。</summary>
+    public static DialogResultCode PrimaryChoiceFor(bool askYesNo) {
+      return askYesNo ? DialogResultCode.Yes : DialogResultCode.Ok;
+    }
+
+    public DialogWindow(string title, string message, bool withInput, string defaultInput, DialogButtonSpec[] buttons, int timeoutSeconds) {
       WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent;
       ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false; SizeToContent = SizeToContent.Height;
       Width = 470; WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -298,10 +390,10 @@ namespace QmModern {
       ScrollViewer msgScroll = new ScrollViewer();
       msgScroll.MaxHeight = 300; msgScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto; msgScroll.Margin = new Thickness(0, 14, 0, 0);
       TextBlock m = new TextBlock();
-      m.Text = message; m.FontSize = 13.5; m.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4));
+      m.Text = message ?? ""; m.FontSize = 13.5; m.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4));
       m.TextWrapping = TextWrapping.Wrap; m.LineHeight = 22;
       msgScroll.Content = m;
-      if (message.Length > 0) sp.Children.Add(msgScroll);
+      if (!string.IsNullOrEmpty(message)) sp.Children.Add(msgScroll);
 
       if (withInput) {
         _box = new TextBox();
@@ -318,21 +410,17 @@ namespace QmModern {
 
       StackPanel btns = new StackPanel(); btns.Orientation = Orientation.Horizontal; btns.HorizontalAlignment = HorizontalAlignment.Right;
       btns.Margin = new Thickness(0, 20, 0, 0);
-      if (askYesNo) {
-        Button no = MakeBtn(noText ?? "否", false, delegate { Choice = 3; Close(); });
-        no.Margin = new Thickness(0, 0, 10, 0);
-        btns.Children.Add(no);
-        if (cancelText != null) {
-          Button cancel = MakeBtn(cancelText, false, delegate { Choice = 4; Close(); });
-          cancel.Margin = new Thickness(0, 0, 10, 0);
-          btns.Children.Add(cancel);
+      _primaryChoice = PrimaryChoiceFor(false);
+      if (buttons != null) {
+        for (int i = 0; i < buttons.Length; i++) {
+          DialogButtonSpec spec = buttons[i];
+          if (spec == null) continue;
+          DialogButtonSpec captured = spec;
+          Button b = MakeBtn(spec.Text, spec.Primary, delegate { ClickButton(captured.Code); });
+          if (i < buttons.Length - 1) b.Margin = new Thickness(0, 0, 10, 0);
+          if (spec.Primary) _primaryChoice = spec.Code;
+          btns.Children.Add(b);
         }
-        Button yes = MakeBtn(yesText ?? "是", true, delegate { Confirm(); });
-        btns.Children.Add(yes);
-      } else {
-        Button ok = MakeBtn(yesText ?? "确定", true, delegate { Confirm(); });
-        ok.MinWidth = 88;
-        btns.Children.Add(ok);
       }
       sp.Children.Add(btns);
       card.Child = sp;
@@ -340,17 +428,52 @@ namespace QmModern {
 
       MouseLeftButtonDown += delegate { try { DragMove(); } catch { } };
       PreviewKeyDown += delegate (object s, KeyEventArgs e) {
-        if (e.Key == Key.Escape) { Close(); e.Handled = true; }
-        else if (e.Key == Key.Enter) { Confirm(); e.Handled = true; }
+        if (e.Key == Key.Escape) {
+          // 有取消按取消；否则有「否」按否处理（弹窗返回 No，确认框返回 false）；否则视为关闭
+          DialogResultCode esc = DialogResultCode.None;
+          if (buttons != null) {
+            for (int i = 0; i < buttons.Length; i++) {
+              if (buttons[i] != null && buttons[i].Code == DialogResultCode.Cancel) { esc = DialogResultCode.Cancel; break; }
+            }
+            if (esc == DialogResultCode.None) {
+              for (int i = 0; i < buttons.Length; i++) {
+                if (buttons[i] != null && buttons[i].Code == DialogResultCode.No) { esc = DialogResultCode.No; break; }
+              }
+            }
+          }
+          Choice = esc;
+          if (_box != null) InputText = _box.Text;
+          Close(); e.Handled = true;
+        } else if (e.Key == Key.Enter) {
+          Confirm(); e.Handled = true;
+        }
       };
       Loaded += delegate {
         if (withInput && _box != null) { _box.Focus(); _box.SelectAll(); }
       };
+      if (timeoutSeconds > 0) {
+        _timer = new DispatcherTimer();
+        _timer.Interval = TimeSpan.FromSeconds(timeoutSeconds);
+        _timer.Tick += delegate {
+          if (_timer != null) _timer.Stop();
+          TimedOut = true;
+          Choice = DialogResultCode.None;
+          Close();
+        };
+        Loaded += delegate { _timer.Start(); };
+      }
+      Closed += delegate { if (_timer != null) _timer.Stop(); };
+    }
+
+    void ClickButton(DialogResultCode code) {
+      Choice = code;
+      if (_box != null) InputText = _box.Text;
+      Close();
     }
 
     void Confirm() {
-      if (_box != null) { Choice = 1; InputText = _box.Text; }
-      else if (Choice == 0) Choice = 1;
+      if (_box != null) { Choice = DialogResultCode.Ok; InputText = _box.Text; }
+      else { Choice = _primaryChoice; }
       Close();
     }
 
@@ -375,12 +498,15 @@ namespace QmModern {
 
   /// <summary>供脚本线程调用：在 UI 线程弹出模态对话框并阻塞等待结果。</summary>
   public static class QDialogs {
-    static T OnUi<T>(Func<T> fn) {
+    static readonly List<DialogWindow> ScriptDialogs = new List<DialogWindow>();
+
+    static T OnUi<T>(Func<T> fn, Func<bool> cancel = null) {
       Application app = Application.Current;
       if (app == null) return default(T);
+      if (cancel != null && cancel()) return default(T);
       try {
         if (app.Dispatcher.CheckAccess()) return fn();
-        return (T)app.Dispatcher.Invoke(fn);
+        return (T)app.Dispatcher.Invoke((Delegate)fn);
       } catch (Exception ex) {
         Program.Log("QDialogs err: " + ex.Message);
         return default(T);
@@ -393,54 +519,135 @@ namespace QmModern {
       else d.WindowStartupLocation = WindowStartupLocation.CenterScreen;
     }
 
-    public static void Message(string text) {
+    static void ShowTracked(DialogWindow d, Func<bool> cancel) {
+      bool tracked = cancel != null;
+      if (tracked) { lock (ScriptDialogs) ScriptDialogs.Add(d); }
+      try {
+        Prep(d);
+        d.ShowDialog();
+      } finally {
+        if (tracked) { lock (ScriptDialogs) ScriptDialogs.Remove(d); }
+      }
+    }
+
+    /// <summary>脚本停止时关闭由脚本线程弹出的模态框，避免停止后仍卡在对话框上。</summary>
+    public static void CloseScriptDialogs() {
+      Application app = Application.Current;
+      if (app == null) return;
+      Action close = delegate {
+        List<DialogWindow> copy;
+        lock (ScriptDialogs) copy = new List<DialogWindow>(ScriptDialogs);
+        foreach (DialogWindow d in copy) {
+          try { d.Choice = DialogResultCode.None; d.Close(); } catch { }
+        }
+      };
+      try {
+        if (app.Dispatcher.CheckAccess()) close();
+        else app.Dispatcher.BeginInvoke(close);
+      } catch { }
+    }
+
+    public static void Message(string text, Func<bool> cancel = null) {
       OnUi<object>(delegate {
-        DialogWindow d = new DialogWindow("天工 · 提示", text ?? "", false, false, null, "确定", null, null);
-        Prep(d);
-        d.ShowDialog();
+        if (cancel != null && cancel()) return null;
+        DialogWindow d = new DialogWindow("天工 · 提示", text ?? "", false, null,
+          new DialogButtonSpec[] { new DialogButtonSpec("确定", DialogResultCode.Ok, true) }, 0);
+        ShowTracked(d, cancel);
         return null;
-      });
+      }, cancel);
     }
 
-    public static string Input(string title, string prompt, string def) {
+    public static string Input(string title, string prompt, string def, Func<bool> cancel = null) {
       return OnUi<string>(delegate {
-        DialogWindow d = new DialogWindow(string.IsNullOrEmpty(title) ? "请输入" : title, prompt ?? "", false, true, def, "确定", null, null);
-        Prep(d);
-        d.ShowDialog();
-        return d.Choice == 1 ? d.InputText : "";
-      });
+        if (cancel != null && cancel()) return "";
+        DialogWindow d = new DialogWindow(string.IsNullOrEmpty(title) ? "请输入" : title, prompt ?? "", true, def,
+          new DialogButtonSpec[] { new DialogButtonSpec("确定", DialogResultCode.Ok, true) }, 0);
+        ShowTracked(d, cancel);
+        return d.Choice == DialogResultCode.Ok ? d.InputText : "";
+      }, cancel);
     }
 
-    /// <summary>vbYesNo(4) 时返回 6=是 / 7=否；其余返回 1。</summary>
-    public static int Popup(string title, string text, int type) {
+    public static bool MapAsk(DialogResultCode choice) {
+      return choice == DialogResultCode.Yes;
+    }
+
+    /// <summary>三选一：返回 1=主按钮 / 2=次按钮 / 0=取消或关闭。</summary>
+    public static int MapAsk3(DialogResultCode choice) {
+      if (choice == DialogResultCode.Yes) return 1;
+      if (choice == DialogResultCode.No) return 2;
+      return 0;
+    }
+
+    public static int MapPopupResult(DialogResultCode choice, bool timedOut) {
+      if (timedOut) return -1;
+      int v = (int)choice;
+      return (v >= 1 && v <= 7) ? v : 0;
+    }
+
+    /// <summary>WshShell.Popup：按 type 低 4 位生成按钮组，seconds &gt; 0 时超时自动关闭并返回 -1。</summary>
+    public static int Popup(string title, string text, int seconds, int type, Func<bool> cancel = null) {
       return OnUi<int>(delegate {
-        bool yesNo = (type & 4) != 0;
-        DialogWindow d = new DialogWindow(string.IsNullOrEmpty(title) ? "天工" : title, text ?? "", yesNo, false, null, "是", "否", null);
-        Prep(d);
-        d.ShowDialog();
-        if (yesNo) return d.Choice == 2 ? 6 : 7;
-        return 1;
-      });
+        if (cancel != null && cancel()) return 0;
+        int group = type & 0x0F;
+        List<DialogButtonSpec> btns = new List<DialogButtonSpec>();
+        switch (group) {
+          case 1: // OK / Cancel
+            btns.Add(new DialogButtonSpec("取消", DialogResultCode.Cancel, false));
+            btns.Add(new DialogButtonSpec("确定", DialogResultCode.Ok, true));
+            break;
+          case 2: // Abort / Retry / Ignore
+            btns.Add(new DialogButtonSpec("中止", DialogResultCode.Abort, false));
+            btns.Add(new DialogButtonSpec("重试", DialogResultCode.Retry, true));
+            btns.Add(new DialogButtonSpec("忽略", DialogResultCode.Ignore, false));
+            break;
+          case 3: // Yes / No / Cancel
+            btns.Add(new DialogButtonSpec("否", DialogResultCode.No, false));
+            btns.Add(new DialogButtonSpec("取消", DialogResultCode.Cancel, false));
+            btns.Add(new DialogButtonSpec("是", DialogResultCode.Yes, true));
+            break;
+          case 4: // Yes / No
+            btns.Add(new DialogButtonSpec("否", DialogResultCode.No, false));
+            btns.Add(new DialogButtonSpec("是", DialogResultCode.Yes, true));
+            break;
+          case 5: // Retry / Cancel
+            btns.Add(new DialogButtonSpec("取消", DialogResultCode.Cancel, false));
+            btns.Add(new DialogButtonSpec("重试", DialogResultCode.Retry, true));
+            break;
+          default: // OK
+            btns.Add(new DialogButtonSpec("确定", DialogResultCode.Ok, true));
+            break;
+        }
+        DialogWindow d = new DialogWindow(string.IsNullOrEmpty(title) ? "天工" : title, text ?? "", false, null, btns.ToArray(), Math.Max(0, seconds));
+        ShowTracked(d, cancel);
+        return MapPopupResult(d.Choice, d.TimedOut);
+      }, cancel);
     }
 
     public static bool Ask(string title, string text, string yesText, string noText) {
       return OnUi<bool>(delegate {
-        DialogWindow d = new DialogWindow(title, text ?? "", true, false, null, yesText, noText, null);
+        DialogWindow d = new DialogWindow(title, text ?? "", false, null,
+          new DialogButtonSpec[] {
+            new DialogButtonSpec(noText ?? "否", DialogResultCode.No, false),
+            new DialogButtonSpec(yesText ?? "是", DialogResultCode.Yes, true)
+          }, 0);
         Prep(d);
         d.ShowDialog();
-        return d.Choice == 2;
+        return MapAsk(d.Choice);
       });
     }
 
     /// <summary>三选一：返回 1=确定(主按钮) / 2=次按钮 / 0=取消或关闭。</summary>
     public static int Ask3(string title, string text, string yesText, string noText, string cancelText) {
       return OnUi<int>(delegate {
-        DialogWindow d = new DialogWindow(title, text ?? "", true, false, null, yesText, noText, cancelText);
+        DialogWindow d = new DialogWindow(title, text ?? "", false, null,
+          new DialogButtonSpec[] {
+            new DialogButtonSpec(noText ?? "否", DialogResultCode.No, false),
+            new DialogButtonSpec(cancelText ?? "取消", DialogResultCode.Cancel, false),
+            new DialogButtonSpec(yesText ?? "确定", DialogResultCode.Yes, true)
+          }, 0);
         Prep(d);
         d.ShowDialog();
-        if (d.Choice == 2) return 1;
-        if (d.Choice == 3) return 2;
-        return 0;
+        return MapAsk3(d.Choice);
       });
     }
   }

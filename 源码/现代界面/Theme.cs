@@ -405,6 +405,8 @@ namespace QmModern {
 
     public static void Apply(bool dark) {
       IsDark = dark;
+      bool highContrast = false;
+      try { highContrast = SystemParameters.HighContrast; } catch { }
       // 强调色：默认流金随深浅色适配；界面定制里选了自定义色则原样使用，并按亮度自动选深/浅文字
       Color accentColor = dark ? Hex("#E7B75C") : Hex("#B07A2C");
       Color accentHoverColor = dark ? Hex("#F7CE7E") : Hex("#94641E");
@@ -416,7 +418,23 @@ namespace QmModern {
         double lum = (0.299 * accentColor.R + 0.587 * accentColor.G + 0.114 * accentColor.B) / 255.0;
         accentTextColor = lum > 0.60 ? Hex("#17130E") : Hex("#FFFBF5");
       }
-      if (dark) {
+      if (highContrast) {
+        // 系统高对比度模式：放弃装饰性配色，改用系统窗口/高亮颜色，并关闭辉光与底纹
+        Color hcBg = SystemColors.WindowColor, hcFg = SystemColors.WindowTextColor;
+        Color hcCtrl = SystemColors.ControlColor, hcCtrlFg = SystemColors.ControlTextColor;
+        Color hcHi = SystemColors.HighlightColor, hcHiFg = SystemColors.HighlightTextColor;
+        Color hcGray = SystemColors.GrayTextColor;
+        accentColor = hcHi; accentHoverColor = hcHi; accentTextColor = hcHiFg;
+        Bg0.Color = hcBg; SideBg.Color = hcCtrl;
+        Bg1.Color = hcBg; Bg2.Color = hcCtrl; Bg3.Color = hcCtrl;
+        Border1.Color = hcFg; Border2.Color = hcFg;
+        Text1.Color = hcFg; Text2.Color = hcFg; Text3.Color = hcGray;
+        AccentSoft.Color = hcBg;
+        Success.Color = hcFg; Danger.Color = hcFg; Warn.Color = hcFg;
+        Hover.Color = hcHi; ScrollThumb.Color = hcFg; RowHover.Color = hcHi; KeyBg.Color = hcBg;
+        TitleBg.Color = hcCtrl; TitleFg.Color = hcCtrlFg; TitleDim.Color = hcCtrlFg;
+        _gridDot.Color = Colors.Transparent;
+      } else if (dark) {
         Bg0.Color = Hex("#080D16"); SideBg.Color = Hex("#0B121E");
         Bg1.Color = Hex("#101927"); Bg2.Color = Hex("#162235"); Bg3.Color = Hex("#1E2E47");
         Border1.Color = Hex("#1E2C42"); Border2.Color = Hex("#304866");
@@ -446,8 +464,14 @@ namespace QmModern {
       Accent.Color = accentColor; AccentHover.Color = accentHoverColor; AccentText.Color = accentTextColor;
       UpdateGradient((LinearGradientBrush)AccentGrad, accentColor, dark);
       UpdateGradient((LinearGradientBrush)LogoGrad, accentColor, dark);
-      UpdateGlow((RadialGradientBrush)GlowBrush1, dark ? Hex("#1E7D96") : Hex("#5FA5BA"), dark ? (byte)0x3A : (byte)0x28);
-      UpdateGlow((RadialGradientBrush)GlowBrush2, dark ? Hex("#C8913C") : Hex("#D9B36C"), dark ? (byte)0x24 : (byte)0x2C);
+      if (highContrast) {
+        foreach (GradientStop gs in ((LinearGradientBrush)AccentGrad).GradientStops) gs.Color = accentColor;
+        foreach (GradientStop gs in ((LinearGradientBrush)LogoGrad).GradientStops) gs.Color = accentColor;
+      }
+      UpdateGlow((RadialGradientBrush)GlowBrush1, highContrast ? Hex("#000000") : (dark ? Hex("#1E7D96") : Hex("#5FA5BA")),
+        highContrast ? (byte)0 : (dark ? (byte)0x3A : (byte)0x28));
+      UpdateGlow((RadialGradientBrush)GlowBrush2, highContrast ? Hex("#000000") : (dark ? Hex("#C8913C") : Hex("#D9B36C")),
+        highContrast ? (byte)0 : (dark ? (byte)0x24 : (byte)0x2C));
       RebuildPattern();
 
       ResourceDictionary r = Application.Current.Resources;

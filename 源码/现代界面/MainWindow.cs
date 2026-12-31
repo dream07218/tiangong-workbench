@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -13,11 +16,16 @@ using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using Path = System.IO.Path;
 
 namespace QmModern {
   public class MainWindow : Window {
-    public string ScriptDir { get { return Path.Combine(BaseDir, "脚本库"); } }
+    public string ScriptDir { get; private set; }
+    public string BuiltinScriptDir { get { return Path.Combine(BaseDir, "脚本库"); } }
+    public bool UsingUserScriptDir {
+      get { return !string.Equals(ScriptDir, BuiltinScriptDir, StringComparison.OrdinalIgnoreCase); }
+    }
     public static string BaseDir {
       get { return Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName); }
     }
@@ -45,19 +53,26 @@ namespace QmModern {
     // 脚本热键
     Dictionary<int, string> _scriptHotkeyPaths = new Dictionary<int, string>();
     Dictionary<string, int> _scriptHotkeyIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<int, int> _scriptHotkeyVks = new Dictionary<int, int>(); // id -> 已注册的功能键 VK
     int _nextScriptHk = 100;
     int _stopHotkeyVk = 0; // 当前注册的脚本停止热键（id = 3）
     const int HkIdScriptStop = 3;
+    string _lastStopHotkeyWarning = "";
+    bool _recorderHotkeysSuspended = false;
 
     public MainWindow() {
       Config.Load();
+      InitScriptDirectory();
       Engine.RecorderDir = ScriptDir;
       if (Tools.Get(Config.Selected) == null || Config.Selected == "lock" || Config.Selected == "picker" || Config.Selected == "recorder" || Config.Selected == "ruler") Config.Selected = "clicker";
       SelectedTool = Config.Selected;
       Theme.Apply(Config.ThemeName != "light");
 
       Title = DisplayBrandName() + " · 自动化工作台";
-      Width = 1240; Height = 790; MinWidth = 1100; MinHeight = 690;
+      Rect wa = SystemParameters.WorkArea;
+      MinWidth = 920; MinHeight = 540;
+      Width = Math.Max(MinWidth, Math.Min(1240, wa.Width - 24));
+      Height = Math.Max(MinHeight, Math.Min(790, wa.Height - 24));
       WindowStartupLocation = WindowStartupLocation.CenterScreen;
       WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResize;
       Background = Theme.Bg0;
@@ -77,8 +92,14 @@ namespace QmModern {
       Engine.ScriptDone = delegate (string name, string result, bool ok) {
         if (_library != null) _library.SyncEngine();
         if (_editor != null) _editor.SyncEngine();
+        if (!ok) {
+          ShowNotice("脚本运行出错", "脚本「" + name + "」运行失败：\r\n" + result + "\r\n\r\n详细信息已写入日志。", Theme.Danger.Color, 9);
+        }
       };
 
+      Closing += delegate (object s, CancelEventArgs e) {
+        if (_editor != null && _page == "editor" && !_editor.TryLeave()) e.Cancel = true;
+      };
       Loaded += OnLoaded;
       StateChanged += OnStateChanged;
       Closed += delegate {
@@ -94,6 +115,80 @@ namespace QmModern {
     }
 
     #region 界面构建
+    /// <summary>全用户安装（Program Files 或 HKLM 登记且安装位置匹配）时脚本库不可写：回退到当前用户可写的 LocalAppData 目录并播种内置脚本。</summary>
+    void InitScriptDirectory() {
+      string builtin = BuiltinScriptDir;
+      if (!IsAllUsersInstalledAt(BaseDir) && CanWriteScriptDir(builtin)) {
+        ScriptDir = builtin;
+        return;
+      }
+      string userDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TianGong", "脚本库");
+      try {
+        Directory.CreateDirectory(userDir);
+        SeedScripts(builtin, userDir);
+      } catch (Exception ex) {
+        Program.Log("InitScriptDirectory seed warn: " + ex.Message);
+      }
+      ScriptDir = userDir;
+    }
+
+    /// <summary>判断程序是否属于全用户安装：管理员写 Program Files 时也不能把用户脚本写进共享目录，避免跨账户泄露或写入失败。</summary>
+    static bool IsAllUsersInstalledAt(string baseDir) {
+      try {
+        string cur = Path.GetFullPath(baseDir).TrimEnd('\\');
+        using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\TianGongWorkbench", false)) {
+          if (k != null) {
+            string scope = k.GetValue("TianGongScope") as string;
+            string loc = k.GetValue("InstallLocation") as string;
+            if (string.Equals(scope, "all", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(loc)) {
+              try {
+                if (string.Equals(Path.GetFullPath(loc).TrimEnd('\\'), cur, StringComparison.OrdinalIgnoreCase)) return true;
+              } catch { }
+            }
+          }
+        }
+        string[] roots = new string[] {
+          Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+          Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+        };
+        foreach (string root in roots) {
+          if (string.IsNullOrEmpty(root)) continue;
+          string r = Path.GetFullPath(root).TrimEnd('\\');
+          if (string.Equals(cur, r, StringComparison.OrdinalIgnoreCase) || cur.StartsWith(r + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+      } catch { }
+      return false;
+    }
+
+    static bool CanWriteScriptDir(string dir) {
+      string probe = null;
+      try {
+        Directory.CreateDirectory(dir);
+        probe = Path.Combine(dir, ".tg_write_probe_" + Guid.NewGuid().ToString("N"));
+        using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { fs.WriteByte(0); }
+        File.Delete(probe);
+        return true;
+      } catch {
+        try { if (probe != null && File.Exists(probe)) File.Delete(probe); } catch { }
+        return false;
+      }
+    }
+
+    static void SeedScripts(string src, string dst) {
+      if (!Directory.Exists(src)) return;
+      Directory.CreateDirectory(dst);
+      foreach (string file in Directory.GetFiles(src)) {
+        string target = Path.Combine(dst, Path.GetFileName(file));
+        if (File.Exists(target)) continue; // 不覆盖用户已修改的同名脚本
+        try { File.Copy(file, target); } catch (Exception ex) { Program.Log("SeedScripts skip " + Path.GetFileName(file) + ": " + ex.Message); }
+      }
+      foreach (string sub in Directory.GetDirectories(src)) {
+        string name = Path.GetFileName(sub);
+        if (name.Equals("_回收站", StringComparison.OrdinalIgnoreCase)) continue;
+        try { SeedScripts(sub, Path.Combine(dst, name)); } catch (Exception ex) { Program.Log("SeedScripts sub warn: " + ex.Message); }
+      }
+    }
+
     void BuildUi() {
       Root = new Grid();
       Root.Background = Theme.Bg0;
@@ -384,11 +479,28 @@ namespace QmModern {
 
     #region 引擎 / 主题 / 脚本热键
     public void StartTool(string id) {
+      if (id == "recorder") SuspendScriptHotkeysForRecorder();
       if (id == "lock" || id == "picker" || id == "recorder" || id == "ruler") { if (Engine.ActiveId != id) Engine.Start(id); return; }
       SelectedTool = id;
       Config.Selected = id; Config.Save();
       _tools.SetSelected(id);
       Engine.Start(id);
+    }
+
+    /// <summary>录制期间注销所有脚本启动热键与脚本停止热键，避免按 F2 等键启动脚本干扰录制（F8/F9 保持可用）。</summary>
+    void SuspendScriptHotkeysForRecorder() {
+      if (_hwnd != IntPtr.Zero) {
+        foreach (int id in _scriptHotkeyPaths.Keys) { try { Native.UnregisterHotKey(_hwnd, id); } catch { } }
+        if (_stopHotkeyVk != 0) {
+          try { Native.UnregisterHotKey(_hwnd, HkIdScriptStop); } catch { }
+          _stopHotkeyVk = 0;
+        }
+      }
+      _scriptHotkeyPaths.Clear();
+      _scriptHotkeyIds.Clear();
+      _scriptHotkeyVks.Clear();
+      _nextScriptHk = 100;
+      _recorderHotkeysSuspended = true;
     }
     public void SelectTool(string id) {
       if (id == SelectedTool) return;
@@ -408,30 +520,54 @@ namespace QmModern {
       StartTool(toolId);
     }
 
-    /// <summary>检测脚本中可能影响系统的指令；返回风险说明，无风险返回 null。注释行不参与判断。</summary>
-    public static string DescribeScriptRisks(string code) {
-      bool runApp = false, shellObj = false;
-      if (!string.IsNullOrEmpty(code)) {
-        foreach (string raw in code.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')) {
-          string line = raw.Trim();
-          if (line.Length == 0 || line.StartsWith("'")) continue;
-          if (line.StartsWith("REM ", StringComparison.OrdinalIgnoreCase) || line.Equals("REM", StringComparison.OrdinalIgnoreCase)) continue;
-          bool inStr = false;
-          for (int i = 0; i < line.Length; i++) {
-            char ch = line[i];
-            if (ch == '"') { if (inStr && i + 1 < line.Length && line[i + 1] == '"') { i++; continue; } inStr = !inStr; }
-            else if (ch == '\'' && !inStr) { line = line.Substring(0, i).Trim(); break; }
+    /// <summary>去掉字符串字面量与注释，避免 MsgBox "RunApp" 之类的文本被误判为风险指令。</summary>
+    static string StripStringsAndComments(string code) {
+      StringBuilder sb = new StringBuilder();
+      bool inStr = false;
+      int i = 0, n = code.Length;
+      while (i < n) {
+        char ch = code[i];
+        if (inStr) {
+          if (ch == '"') {
+            if (i + 1 < n && code[i + 1] == '"') { i += 2; continue; }
+            inStr = false; sb.Append(' '); i++; continue;
           }
-          if (line.Length == 0) continue;
-          if (!runApp && System.Text.RegularExpressions.Regex.IsMatch(line, @"\bRunApp\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) runApp = true;
-          if (!shellObj && System.Text.RegularExpressions.Regex.IsMatch(line, @"\bCreateObject\b|\bWScript\.Shell\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) shellObj = true;
+          if (ch == '\n' || ch == '\r') { inStr = false; sb.Append('\n'); }
+          i++; continue;
         }
+        if (ch == '"') { inStr = true; i++; continue; }
+        if (ch == '\'') {
+          while (i < n && code[i] != '\n' && code[i] != '\r') i++;
+          continue;
+        }
+        sb.Append(ch); i++;
       }
+      string noStrings = sb.ToString();
+      // 整行的 REM 注释
+      return Regex.Replace(noStrings, @"(?im)^[ \t]*REM\b[^\n\r]*", "");
+    }
+
+    /// <summary>检测脚本中可能影响系统的指令；返回风险说明，无风险返回 null。字符串内文字与注释不参与判断。</summary>
+    public static string DescribeScriptRisks(string code) {
+      if (string.IsNullOrEmpty(code)) return null;
+      string stripped = StripStringsAndComments(code);
+      bool runApp = Regex.IsMatch(stripped, @"\bRunApp\b", RegexOptions.IgnoreCase);
+      bool shellObj = Regex.IsMatch(stripped, @"\bCreateObject\b|\bWScript\.Shell\b", RegexOptions.IgnoreCase);
       if (!runApp && !shellObj) return null;
       string risks = "";
       if (runApp) risks += "· RunApp：启动外部程序\n";
       if (shellObj) risks += "· CreateObject / WScript.Shell：可执行系统命令或修改注册表\n";
       return risks.TrimEnd('\n');
+    }
+
+    /// <summary>统一的脚本启动入口：风险指令确认 → Engine.StartScript。返回 false 表示用户在确认框里取消。</summary>
+    public bool StartScriptChecked(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName) {
+      string risks = DescribeScriptRisks(code);
+      if (risks != null) {
+        if (!QDialogs.Ask("运行脚本前确认", "脚本「" + name + "」包含可能影响系统的指令：\n\n" + risks + "\n\n只有在你信任脚本来源并理解其内容时才继续运行。", "仍要运行", "取消")) return false;
+      }
+      Engine.StartScript(name, code, repeatType, repeatNumber, scriptDir, stopKeyName);
+      return true;
     }
 
     /// <summary>用内置 Q 解释器运行脚本文件（脚本库「运行」按钮 / 启用启动热键触发）。</summary>
@@ -441,12 +577,8 @@ namespace QmModern {
         QScriptDoc doc = QScriptDoc.Load(path);
         string name = Path.GetFileNameWithoutExtension(path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
-        string risks = DescribeScriptRisks(code);
-        if (risks != null) {
-          if (!QDialogs.Ask("运行脚本前确认", "脚本「" + name + "」包含可能影响系统的指令：\n\n" + risks + "\n\n只有在你信任脚本来源并理解其内容时才继续运行。", "仍要运行", "取消")) return;
-        }
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
-        Engine.StartScript(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey);
+        StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey);
       } catch (Exception ex) {
         Program.Log("RunScriptFile fail: " + ex.Message);
         QDialogs.Message("无法运行脚本：" + ex.Message);
@@ -470,6 +602,10 @@ namespace QmModern {
       if (_editor != null) _editor.SyncEngine();
       if (_settings != null && _page == "settings") _settings.SyncStats();
       RefreshEngineCard();
+      if (_recorderHotkeysSuspended && Engine.ActiveId != "recorder") {
+        _recorderHotkeysSuspended = false;
+        RegisterScriptHotkeys();
+      }
       SyncScriptStopHotkey();
       HandlePendingRecorder();
     }
@@ -478,7 +614,7 @@ namespace QmModern {
       string empty = Engine.PendingRecorderEmpty;
       if (empty != null) {
         Engine.PendingRecorderEmpty = null;
-        string msg = empty == "1" ? "没有录制到任何操作（鼠标点击或键盘按键）。" : empty;
+        string msg = empty == "1" ? "没有录制到任何操作（鼠标左/右键或键盘按键）。" : empty;
         ShowNotice("录制结束", msg, Theme.ToolAccent[6], 4);
       }
       string path = Engine.PendingRecorderPath;
@@ -487,6 +623,13 @@ namespace QmModern {
         int steps = Engine.PendingRecorderSteps;
         try {
           if (_library != null) _library.Reload();
+          // 当前编辑器有未保存修改时先询问，取消则不要覆盖正在编辑的内容
+          if (_editor != null && _page == "editor" && _editor.IsDirty) {
+            if (!_editor.TryLeave()) {
+              ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(path) + "\r\n共记录 " + steps + " 个动作。当前编辑器有未保存修改，未自动打开，请到脚本库中手动打开。", Theme.ToolAccent[6], 6);
+              return;
+            }
+          }
           ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(path) + "\r\n共记录 " + steps + " 个动作，已打开编辑器。", Theme.Accent.Color, 4);
           ScriptItem it = new ScriptItem();
           it.FilePath = path; it.Name = Path.GetFileNameWithoutExtension(path);
@@ -504,30 +647,63 @@ namespace QmModern {
       } catch (Exception ex) { Program.Log("ShowNotice err: " + ex.Message); }
     }
 
+    /// <summary>可注册为脚本热键的功能键：F1–F12，排除全局工具保留的 F8（启动/停止工具）与 F9（全部停止）。</summary>
+    public static bool IsValidScriptFunctionKey(int vk) {
+      return vk >= 112 && vk <= 123 && vk != 0x77 && vk != 0x78;
+    }
+
     void SyncScriptStopHotkey() {
       if (_hwnd == IntPtr.Zero) return;
       int want = 0;
+      string warn = "";
       if (Engine.ActiveKind == "script") {
         // Engine.ActiveScriptStopKey 是键名，如 F12
-        int vk = QScriptDoc.NameToVk(Engine.ActiveScriptStopKey ?? "");
-        if (vk != 0 && vk != 0x77 && vk != 0x78 && vk != _stopHotkeyVk) want = vk;
-        else if (vk == _stopHotkeyVk) return;
+        string keyName = Engine.ActiveScriptStopKey ?? "";
+        int vk = QScriptDoc.NameToVk(keyName);
+        if (vk != 0) {
+          if (!IsValidScriptFunctionKey(vk)) {
+            warn = "脚本停止热键「" + keyName + "」不可用：只支持 F1–F12，且 F8 / F9 保留给全局工具；已回退为 F9 全部停止。";
+          } else if (_scriptHotkeyVks.ContainsValue(vk)) {
+            warn = "脚本停止热键 F" + (vk - 111) + " 与已启用的脚本启动热键冲突，已回退为 F9 全部停止。";
+          } else {
+            want = vk;
+          }
+        }
       }
+      if (warn.Length > 0) {
+        if (warn != _lastStopHotkeyWarning) {
+          _lastStopHotkeyWarning = warn;
+          ShowNotice("脚本停止热键未生效", warn + "\r\n可在脚本编辑器左侧修改停止热键。", Theme.Warn.Color, 6);
+        }
+      } else {
+        _lastStopHotkeyWarning = "";
+      }
+      if (want == _stopHotkeyVk) return;
       if (_stopHotkeyVk != 0) {
         try { Native.UnregisterHotKey(_hwnd, HkIdScriptStop); } catch { }
         _stopHotkeyVk = 0;
       }
       if (want != 0) {
-        if (Native.RegisterHotKey(_hwnd, HkIdScriptStop, 0x4000, (uint)want)) _stopHotkeyVk = want;
+        if (Native.RegisterHotKey(_hwnd, HkIdScriptStop, 0x4000, (uint)want)) {
+          _stopHotkeyVk = want;
+        } else {
+          string fail = "F" + (want - 111) + " 注册失败（可能被其他程序占用），已回退为 F9 全部停止。";
+          if (fail != _lastStopHotkeyWarning) {
+            _lastStopHotkeyWarning = fail;
+            ShowNotice("脚本停止热键未生效", fail, Theme.Warn.Color, 6);
+          }
+        }
       }
     }
 
     /// <summary>扫描脚本库中「启用启动热键」的脚本并注册全局热键（id 100+）。</summary>
     public void RegisterScriptHotkeys() {
       if (_hwnd == IntPtr.Zero) return;
+      if (_recorderHotkeysSuspended || Engine.ActiveId == "recorder") return;
       foreach (int id in _scriptHotkeyPaths.Keys) { try { Native.UnregisterHotKey(_hwnd, id); } catch { } }
       _scriptHotkeyPaths.Clear();
       _scriptHotkeyIds.Clear();
+      _scriptHotkeyVks.Clear();
       _nextScriptHk = 100;
       List<string> failures = new List<string>();
       try {
@@ -536,16 +712,33 @@ namespace QmModern {
           QScriptDoc doc;
           try { doc = QScriptDoc.Load(f); } catch { continue; }
           if (!doc.Enabled) continue;
+          string sname = Path.GetFileNameWithoutExtension(f);
           int vk = doc.BeginHotkey;
-          if (vk < 112 || vk > 123) continue;      // 仅 F1–F12 可注册为全局启动键
-          if (vk == 0x77 || vk == 0x78) { failures.Add("F" + (vk - 111) + " 与全局 F8/F9 冲突，脚本「" + Path.GetFileNameWithoutExtension(f) + "」未注册。"); continue; }
-          int id = _nextScriptHk++;
+          if (vk == 0) {
+            failures.Add("脚本「" + sname + "」已启用启动热键，但未设置具体功能键（只能是 F1–F12，且 F8/F9 已保留），未注册。");
+            continue;
+          }
+          if (vk < 112 || vk > 123) {
+            failures.Add("脚本「" + sname + "」的启动热键无效（只能是 F1–F12），未注册。");
+            continue;
+          }
+          if (vk == 0x77 || vk == 0x78) {
+            failures.Add("F" + (vk - 111) + " 与全局 F8/F9 冲突，脚本「" + sname + "」未注册。");
+            continue;
+          }
+          if (_scriptHotkeyVks.ContainsValue(vk)) {
+            failures.Add("F" + (vk - 111) + " 与已启用的其他脚本启动热键重复，脚本「" + sname + "」未注册。");
+            continue;
+          }
+          int id = _nextScriptHk;
           if (Native.RegisterHotKey(_hwnd, id, 0x4000, (uint)vk)) {
+            _nextScriptHk++;
             _scriptHotkeyPaths[id] = f;
             _scriptHotkeyIds[f] = id;
+            _scriptHotkeyVks[id] = vk;
             Program.Log("ScriptHotkey F" + (vk - 111) + " -> " + Path.GetFileName(f));
           } else {
-            failures.Add("F" + (vk - 111) + " 注册失败（与其他脚本或系统热键冲突）：「" + Path.GetFileNameWithoutExtension(f) + "」。");
+            failures.Add("F" + (vk - 111) + " 注册失败（与系统或其他程序热键冲突）：「" + sname + "」。");
           }
         }
       } catch { }
@@ -558,6 +751,48 @@ namespace QmModern {
       } else {
         _lastHotkeyWarning = "";
       }
+    }
+
+    /// <summary>保存脚本前校验热键配置：F8/F9 保留、启用必须有启动键、启动/停止不能相同、不能与其他已启用脚本重复。</summary>
+    public bool ValidateScriptHotkeys(string path, QScriptDoc doc, out string message) {
+      message = "";
+      if (doc == null) return true;
+      if (doc.BeginHotkey != 0 && !IsValidScriptFunctionKey(doc.BeginHotkey)) {
+        message = (doc.BeginHotkey == 0x77 || doc.BeginHotkey == 0x78)
+          ? "启动热键 F" + (doc.BeginHotkey - 111) + " 已被全局快捷键占用（F8 启动/停止工具、F9 全部停止），请另选。"
+          : "启动热键只能是 F1–F12。";
+        return false;
+      }
+      if (doc.StopHotkey != 0 && !IsValidScriptFunctionKey(doc.StopHotkey)) {
+        message = (doc.StopHotkey == 0x77 || doc.StopHotkey == 0x78)
+          ? "停止热键 F" + (doc.StopHotkey - 111) + " 已被全局快捷键占用（F8 启动/停止工具、F9 全部停止），请另选。"
+          : "停止热键只能是 F1–F12。";
+        return false;
+      }
+      if (doc.Enabled && doc.BeginHotkey == 0) {
+        message = "已打开「启用启动热键」，但启动热键设为「无」。请选择一个 F1–F12 功能键（F8/F9 除外），或关闭启用开关。";
+        return false;
+      }
+      if (doc.BeginHotkey != 0 && doc.StopHotkey != 0 && doc.BeginHotkey == doc.StopHotkey) {
+        message = "启动热键和停止热键不能是同一个键（F" + (doc.BeginHotkey - 111) + "）。";
+        return false;
+      }
+      if (doc.Enabled && doc.BeginHotkey != 0) {
+        try {
+          if (Directory.Exists(ScriptDir)) {
+            foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
+              if (!string.IsNullOrEmpty(path) && string.Equals(Path.GetFullPath(f), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) continue;
+              QScriptDoc other;
+              try { other = QScriptDoc.Load(f); } catch { continue; }
+              if (other.Enabled && other.BeginHotkey == doc.BeginHotkey) {
+                message = "启动热键 F" + (doc.BeginHotkey - 111) + " 已被脚本「" + Path.GetFileNameWithoutExtension(f) + "」使用，请换一个功能键。";
+                return false;
+              }
+            }
+          }
+        } catch (Exception ex) { Program.Log("ValidateScriptHotkeys scan warn: " + ex.Message); }
+      }
+      return true;
     }
 
     public void SetTheme(bool dark) { Config.ThemeName = dark ? "dark" : "light"; ApplyAppearance(true); }
@@ -702,10 +937,10 @@ namespace QmModern {
         if (Engine.ActiveId == "qscript") _editor.SyncEngine();
       };
       _poll.Start();
-      // 启动时后台检查一次新版本（可关闭，且 24 小时内最多请求一次，失败静默不阻塞使用）
+      // 启动时后台检查一次新版本（可关闭，且 24 小时内最多请求一次，失败不写节流时间，避免断网一次后一天都不再检查）
       if (Config.UpdateCheckOnStartup && UpdateChecker.ShouldAutoCheck()) {
         UpdateChecker.CheckAsync(delegate(UpdateInfo info) {
-          UpdateChecker.MarkAutoCheck();
+          if (info != null && string.IsNullOrEmpty(info.Error)) UpdateChecker.MarkAutoCheck();
           if (info == null || !string.IsNullOrEmpty(info.Error) || !info.IsNewer) return;
           try {
             Dispatcher.BeginInvoke(new Action(delegate {
@@ -715,6 +950,18 @@ namespace QmModern {
           } catch { }
         });
       }
+    }
+
+    /// <summary>第二个实例被唤醒时，把已在运行的主窗口还原并带到最前。</summary>
+    public void ActivateExistingInstance() {
+      try {
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        if (!IsVisible) Show();
+        Activate();
+        bool oldTop = Topmost;
+        Topmost = true; Topmost = oldTop;
+        Focus();
+      } catch { }
     }
 
     /// <summary>离屏截图模式：切主题 / 切页面并同步状态（不写配置）。</summary>

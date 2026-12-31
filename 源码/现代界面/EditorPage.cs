@@ -138,6 +138,7 @@ namespace QmModern {
       }
     }
     public FrameworkElement RightHeader { get { return null; } }
+    public bool IsDirty { get { return _dirty; } }
     public FrameworkElement Body { get { return _root; } }
     public void OnShow() { }
     #endregion
@@ -415,8 +416,9 @@ namespace QmModern {
     }
 
     string StopKeyName() {
-      string s = _doc == null ? "" : QScriptDoc.VkToName(_doc.StopHotkey);
-      return string.IsNullOrEmpty(s) || s == "无" ? "F9（全部停止）" : s;
+      int vk = _doc == null ? 0 : _doc.StopHotkey;
+      if (vk == 0 || !MainWindow.IsValidScriptFunctionKey(vk)) return "F9（全部停止）";
+      return QScriptDoc.VkToName(vk);
     }
 
     List<string> UiCodeLines() {
@@ -442,6 +444,12 @@ namespace QmModern {
     public bool Save() {
       if (_doc == null) return false;
       ApplyFromUi();
+      string hotkeyErr;
+      if (_win != null && !_win.ValidateScriptHotkeys(_path, _doc, out hotkeyErr)) {
+        SetStatus("热键设置有误：" + hotkeyErr, Theme.Danger);
+        QDialogs.Message("热键设置有误：" + hotkeyErr);
+        return false;
+      }
       try {
         _doc.ApplyPropsToHeader();
         _doc.Save();
@@ -579,9 +587,17 @@ namespace QmModern {
       ApplyFromUi();
       _doc.ReparseVars();
       string code = string.Join("\n", _doc.CodeLines.ToArray());
-      SetStatus("正在运行…", Theme.Accent);
       _lastResultSig = "";
-      Engine.StartScript(_name, code, _doc.RepeatType, _doc.RepeatNumber, _win.ScriptDir, StopKeyName());
+      if (_win != null) {
+        if (!_win.StartScriptChecked(_name, code, _doc.RepeatType, _doc.RepeatNumber, _win.ScriptDir, StopKeyName())) {
+          SetStatus("已取消运行（风险指令确认未通过）", Theme.Text2);
+          UpdateRunButton();
+          return;
+        }
+      } else {
+        Engine.StartScript(_name, code, _doc.RepeatType, _doc.RepeatNumber, "", StopKeyName());
+      }
+      SetStatus("正在运行…", Theme.Accent);
       UpdateRunButton();
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace QmModern {
   /// <summary>内置自测：不触碰真实键鼠，用 Mock 宿主验证解释器 / 文件模型 / 引擎生命周期。</summary>
@@ -31,6 +32,25 @@ namespace QmModern {
       catch (QEndScriptException) { return "OK"; }
       catch (QError e) { return "ERR:" + e.Line + ":" + e.Message; }
       catch (Exception ex) { return "EX:" + ex.Message; }
+    }
+
+    static string RunCode(string code, MockScriptHost host, int maxSteps, int maxRounds) {
+      try {
+        QInterpreter it = new QInterpreter(code, host);
+        it.MaxSteps = maxSteps;
+        it.MaxRounds = maxRounds;
+        it.Run();
+        return "OK";
+      } catch (QTestLimitException) { return "LIMIT"; }
+      catch (QEndScriptException) { return "OK"; }
+      catch (QError e) { return "ERR:" + e.Line + ":" + e.Message; }
+      catch (Exception ex) { return "EX:" + ex.Message; }
+    }
+
+    static bool BytesEqual(byte[] a, byte[] b) {
+      if (a == null || b == null || a.Length != b.Length) return false;
+      for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+      return true;
     }
 
     static string JoinActs(MockScriptHost h, int max) {
@@ -433,6 +453,151 @@ namespace QmModern {
         bool riskOk = r1 != null && r1.Contains("RunApp") && r2 != null && r2.Contains("注册表");
         Check("脚本风险提示：RunApp/CreateObject 运行前确认，注释不误报", safeOk && riskOk, "safe=" + safeOk + " r1=" + (r1 ?? "null") + " r2=" + (r2 ?? "null"));
       } catch (Exception ex) { Check("脚本风险提示：RunApp/CreateObject 运行前确认，注释不误报", false, ex.ToString()); }
+
+      // 8. 对话框返回码映射（Ask/Ask3/Popup）
+      try {
+        bool askOk = QDialogs.MapAsk(DialogResultCode.Yes) && !QDialogs.MapAsk(DialogResultCode.No) && !QDialogs.MapAsk(DialogResultCode.None)
+          && DialogWindow.PrimaryChoiceFor(true) == DialogResultCode.Yes && DialogWindow.PrimaryChoiceFor(false) == DialogResultCode.Ok;
+        bool ask3Ok = QDialogs.MapAsk3(DialogResultCode.Yes) == 1 && QDialogs.MapAsk3(DialogResultCode.No) == 2
+          && QDialogs.MapAsk3(DialogResultCode.Cancel) == 0 && QDialogs.MapAsk3(DialogResultCode.None) == 0;
+        bool popupOk = QDialogs.MapPopupResult(DialogResultCode.Ok, false) == 1 && QDialogs.MapPopupResult(DialogResultCode.Cancel, false) == 2
+          && QDialogs.MapPopupResult(DialogResultCode.Abort, false) == 3 && QDialogs.MapPopupResult(DialogResultCode.Retry, false) == 4
+          && QDialogs.MapPopupResult(DialogResultCode.Ignore, false) == 5 && QDialogs.MapPopupResult(DialogResultCode.Yes, false) == 6
+          && QDialogs.MapPopupResult(DialogResultCode.No, false) == 7 && QDialogs.MapPopupResult(DialogResultCode.None, true) == -1
+          && QDialogs.MapPopupResult(DialogResultCode.None, false) == 0;
+        Check("对话框返回码：Ask/Ask3/Popup 与超时 -1", askOk && ask3Ok && popupOk, "ask=" + askOk + " ask3=" + ask3Ok + " popup=" + popupOk);
+      } catch (Exception ex) { Check("对话框返回码：Ask/Ask3/Popup 与超时 -1", false, ex.ToString()); }
+
+      // 9. 中键点击 / 鼠标三键分派
+      try {
+        MockScriptHost h = new MockScriptHost();
+        string st = RunCode("LeftClick 2\nRightClick 1\nMiddleClick 3", h, 0, 1);
+        string acts = JoinActs(h, 5);
+        Check("LeftClick/RightClick/MiddleClick 分派到左/右/中键", st == "OK" && acts == "LeftClick:2 ; RightClick:1 ; MiddleClick:3", st + " :: " + acts);
+      } catch (Exception ex) { Check("LeftClick/RightClick/MiddleClick 分派到左/右/中键", false, ex.ToString()); }
+
+      // 10. GBK 编码边缘：B0 A1(啊) 恰为合法 UTF-8；emoji 保存被阻止且原文件不变；DropList 引号内 } | 解析
+      try {
+        string tmpG = Path.Combine(Path.GetTempPath(), "qm_selftest_gbk_aword_" + Guid.NewGuid().ToString("N") + ".Q");
+        string gbkTemplate = "[General]\r\nDescription=啊\r\nSyntaxVersion=2\r\nBeginHotkey=112\r\nStopHotkey=123\r\nMacroID=ENC00002\r\nEnable=0\r\n[Repeat]\r\nType=0\r\nNumber=1\r\n[Comment]\r\n[Script]\r\nTracePrint 1\r\n";
+        File.WriteAllText(tmpG, gbkTemplate, QScriptDoc.Gbk);
+        QScriptDoc dG = QScriptDoc.Load(tmpG);
+        Check("GBK 文本恰为合法 UTF-8 时仍按 GBK 正确解码（啊 = B0 A1）", dG.Description == "啊", "desc=" + dG.Description);
+        try { File.Delete(tmpG); } catch { }
+
+        string tmpE = Path.Combine(Path.GetTempPath(), "qm_selftest_gbk_emoji_" + Guid.NewGuid().ToString("N") + ".Q");
+        QScriptDoc dE = new QScriptDoc();
+        dE.FilePath = tmpE;
+        dE.Header.AddRange(new string[] { "[General]", "Description=编码测试", "SyntaxVersion=2", "BeginHotkey=112", "StopHotkey=123", "MacroID=ENC00003", "Enable=0", "[Repeat]", "Type=0", "Number=1", "[Comment]" });
+        dE.CodeLines.AddRange(new string[] { "TracePrint 1" });
+        dE.Description = "编码测试";
+        dE.ApplyPropsToHeader(); dE.Save();
+        byte[] before = File.ReadAllBytes(tmpE);
+        dE.Description = "带表情😀的说明";
+        dE.ApplyPropsToHeader();
+        bool blocked = false; string errMsg = "";
+        try { dE.Save(); } catch (InvalidOperationException ex) { blocked = true; errMsg = ex.Message; }
+        QScriptDoc dE2 = QScriptDoc.Load(tmpE);
+        bool unchanged = blocked && dE2.Description == "编码测试" && BytesEqual(before, File.ReadAllBytes(tmpE)) && errMsg.Contains("GBK");
+        Check("保存含 emoji 的脚本被阻止且不损坏原文件", unchanged, errMsg);
+        try { File.Delete(tmpE); File.Delete(tmpE + ".bak"); File.Delete(tmpE + ".tmp"); } catch { }
+
+        QScriptDoc dl = new QScriptDoc();
+        dl.CodeLines.Add("UserVar mode=DropList{\"a}b\":1|\"c|d\" : 2|\"含\"\"引号\":3}=2 说明");
+        dl.ReparseVars();
+        bool dropOk = dl.Vars.Count == 1 && dl.Vars[0].Kind == "droplist" && dl.Vars[0].OptionLabels.Count == 3
+          && dl.Vars[0].OptionLabels[0] == "a}b" && dl.Vars[0].OptionLabels[1] == "c|d" && dl.Vars[0].OptionLabels[2] == "含\"引号"
+          && dl.Vars[0].OptionValues[0] == 1 && dl.Vars[0].OptionValues[1] == 2 && dl.Vars[0].OptionValues[2] == 3
+          && dl.Vars[0].SelectedValue == 2 && dl.Vars[0].Desc == "说明";
+        Check("DropList 标签含 } / | / 转义引号可正确解析", dropOk,
+          dl.Vars.Count == 1 ? ("n=" + dl.Vars[0].OptionLabels.Count + " labels=" + string.Join(",", dl.Vars[0].OptionLabels.ToArray())) : "vars=" + dl.Vars.Count);
+      } catch (Exception ex) { Check("GBK/emoji/DropList 编码解析", false, ex.ToString()); }
+
+      // 11. 热键配置：越界值读取后被钳制、F1–F12 合法性（排除 F8/F9）
+      try {
+        string tmpH = Path.Combine(Path.GetTempPath(), "qm_selftest_hotkey_" + Guid.NewGuid().ToString("N") + ".Q");
+        string badHot = "[General]\r\nDescription=热键测试\r\nSyntaxVersion=2\r\nBeginHotkey=65\r\nStopHotkey=124\r\nMacroID=HK000001\r\nEnable=1\r\n[Repeat]\r\nType=0\r\nNumber=1\r\n[Comment]\r\n[Script]\r\nTracePrint 1\r\n";
+        File.WriteAllText(tmpH, badHot, new UTF8Encoding(false));
+        QScriptDoc dh = QScriptDoc.Load(tmpH);
+        bool ok = dh.BeginHotkey == 0 && dh.StopHotkey == 0
+          && MainWindow.IsValidScriptFunctionKey(112) && !MainWindow.IsValidScriptFunctionKey(120)
+          && !MainWindow.IsValidScriptFunctionKey(119) && !MainWindow.IsValidScriptFunctionKey(124) && MainWindow.IsValidScriptFunctionKey(123);
+        Check("热键读取：非功能键/F8/F9 越界值钳制为 0", ok, "begin=" + dh.BeginHotkey + " stop=" + dh.StopHotkey);
+        try { File.Delete(tmpH); } catch { }
+      } catch (Exception ex) { Check("热键读取：非功能键/F8/F9 越界值钳制为 0", false, ex.ToString()); }
+
+      // 12. 解释器递归保护 + WshShell.Run(wait/style/退出码) + 启动命令解析
+      try {
+        MockScriptHost h1 = new MockScriptHost();
+        string st1 = RunCode("Sub A()\n    Call A()\nEnd Sub\nCall A()", h1, 0, 1);
+        MockScriptHost h2 = new MockScriptHost();
+        string st2 = RunCode("Sub B()\n    B\nEnd Sub\nB", h2, 0, 1);
+        bool recOk = st1.StartsWith("ERR:") && st1.Contains("递归") && st2.StartsWith("ERR:") && st2.Contains("递归");
+        Check("解释器：无限递归返回带行号错误而不栈溢出", recOk, "call=" + st1 + " / cmd=" + st2);
+
+        MockScriptHost h3 = new MockScriptHost();
+        h3.RunExitCode = 7;
+        string st3 = RunCode("Set sh = CreateObject(\"WScript.Shell\")\nr = sh.Run(\"notepad.exe\", 2, True)\nTracePrint r", h3, 0, 1);
+        bool runOk = st3 == "OK" && HasAct(h3, "Run:notepad.exe") && h3.LastRunWait && h3.LastRunStyle == 2 && HasAct(h3, "Trace:7");
+        MockScriptHost h4 = new MockScriptHost();
+        string st4 = RunCode("Set sh = CreateObject(\"WScript.Shell\")\nr = sh.Run(\"notepad.exe\")", h4, 0, 1);
+        bool runDefaultOk = st4 == "OK" && !h4.LastRunWait && h4.LastRunStyle == 1;
+        Check("WScript.Shell.Run：windowStyle / wait / 退出码传递", runOk && runDefaultOk,
+          st3 + " wait=" + h3.LastRunWait + " style=" + h3.LastRunStyle + " / " + st4 + " wait=" + h4.LastRunWait + " style=" + h4.LastRunStyle);
+
+        string f1, a1, f2, a2, f3, a3;
+        Win32ScriptHost.SplitCommandLine("\"C:\\Program Files\\App\\a.exe\" --flag \"x y\"", out f1, out a1);
+        Win32ScriptHost.SplitCommandLine("notepad.exe C:\\a b.txt", out f2, out a2);
+        Win32ScriptHost.SplitCommandLine("\"C:\\Program Files\\My App\\x.exe\"", out f3, out a3);
+        bool parseOk = f1 == "C:\\Program Files\\App\\a.exe" && a1 == "--flag \"x y\"" && f2 == "notepad.exe" && a2 == "C:\\a b.txt"
+          && f3 == "C:\\Program Files\\My App\\x.exe" && a3 == ""
+          && Win32ScriptHost.MapWindowStyle(0) == System.Diagnostics.ProcessWindowStyle.Hidden
+          && Win32ScriptHost.MapWindowStyle(2) == System.Diagnostics.ProcessWindowStyle.Minimized
+          && Win32ScriptHost.MapWindowStyle(3) == System.Diagnostics.ProcessWindowStyle.Maximized
+          && Win32ScriptHost.MapWindowStyle(1) == System.Diagnostics.ProcessWindowStyle.Normal;
+        Check("Win32 RunCommand：带引号路径/空格参数/窗口样式解析", parseOk, "f1=" + f1 + " a1=" + a1 + " f2=" + f2 + " a2=" + a2);
+      } catch (Exception ex) { Check("解释器递归保护 / RunCommand 测试", false, ex.ToString()); }
+
+      // 13. 更新检查节流：未来时间戳/过期/近期
+      try {
+        DateTime nowUtc = new DateTime(2026, 12, 31, 12, 0, 0, DateTimeKind.Utc);
+        bool ok = UpdateChecker.IsAutoCheckDue(0, nowUtc)
+          && UpdateChecker.IsAutoCheckDue(nowUtc.AddHours(2).Ticks, nowUtc)
+          && UpdateChecker.IsAutoCheckDue(nowUtc.AddHours(-25).Ticks, nowUtc)
+          && !UpdateChecker.IsAutoCheckDue(nowUtc.AddHours(-1).Ticks, nowUtc)
+          && !UpdateChecker.IsAutoCheckDue(nowUtc.AddMinutes(-10).Ticks, nowUtc);
+        Check("更新检查节流：失败不写时间戳，未来时间戳视为无效", ok, "");
+      } catch (Exception ex) { Check("更新检查节流：失败不写时间戳，未来时间戳视为无效", false, ex.ToString()); }
+
+      // 14. 风险扫描字符串字面量抑制误报
+      try {
+        string fake = "MsgBox \"RunApp is demo\"\n' RunApp x\nRem CreateObject(\"WScript.Shell\")\nTracePrint \"WScript.Shell\"";
+        bool noFalse = MainWindow.DescribeScriptRisks(fake) == null;
+        bool realRun = MainWindow.DescribeScriptRisks("MsgBox \"ok\"\nRunApp \"notepad.exe\"") != null;
+        bool realShell = MainWindow.DescribeScriptRisks("x = CreateObject(\"WScript.Shell\")") != null;
+        Check("风险提示：字符串字面量中的 RunApp/CreateObject 不误报", noFalse && realRun && realShell,
+          "noFalse=" + noFalse + " realRun=" + realRun + " realShell=" + realShell);
+      } catch (Exception ex) { Check("风险提示：字符串字面量中的 RunApp/CreateObject 不误报", false, ex.ToString()); }
+
+      // 15. 注册表读写（只读系统 ProductName + HKCU 自测键写读清理）
+      try {
+        Win32ScriptHost wh = new Win32ScriptHost(delegate { return false; });
+        string product = wh.RegRead(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProductName");
+        string sub = @"Software\TianGongWorkbenchSelfTest_" + Guid.NewGuid().ToString("N");
+        string full = @"HKCU\" + sub + @"\Probe";
+        bool writeRead = false; string readBack = "";
+        try {
+          wh.RegWrite(full, "hello-天工");
+          readBack = wh.RegRead(full);
+          writeRead = readBack == "hello-天工";
+        } finally {
+          try { Registry.CurrentUser.DeleteSubKeyTree(sub, false); } catch { }
+        }
+        bool afterClean = wh.RegRead(full) == "";
+        bool unknownRoot = wh.RegRead(@"BOGUS\X\Y") == "";
+        Check("注册表：HKLM 只读读取、HKCU 建键写入读回并清理", product.Length > 0 && writeRead && afterClean && unknownRoot,
+          "product=" + product + " readBack=" + readBack + " afterClean=" + afterClean);
+      } catch (Exception ex) { Check("注册表：HKLM 只读读取、HKCU 建键写入读回并清理", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);

@@ -34,6 +34,7 @@ namespace QmModern {
     public int RepeatNumber = 1;
 
     public static readonly Encoding Gbk = Encoding.GetEncoding(936);
+    static readonly Encoding GbkStrict = Encoding.GetEncoding(936, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
 
     /// <summary>读取脚本文本：兼容仓库中的 UTF-8 与运行时使用的 GBK（自动识别，ASCII 同样适用）。</summary>
     public static string ReadAllTextAuto(string path) {
@@ -42,12 +43,55 @@ namespace QmModern {
         return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
       if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
         return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+      string utf8Text;
       try {
         // 严格 UTF-8 解码：合法的 UTF-8 中文脚本正常识别；GBK 字节序列通常会在此抛出异常
-        return new UTF8Encoding(false, true).GetString(bytes);
+        utf8Text = new UTF8Encoding(false, true).GetString(bytes);
       } catch (DecoderFallbackException) {
         return Gbk.GetString(bytes);
       }
+      // 极少见但真实存在的误判：纯 GBK 字节（如「啊」= B0 A1）恰好也是合法 UTF-8。
+      // 若解码结果不含真正中文、只含拉丁扩展/希腊/希伯来/撒玛利亚等异常区段字符，
+      // 且这些字节按 GBK 严格解码能还原出中文并能无损回写原字节，则按 GBK 处理。
+      if (LooksLikeMisdecodedGbk(utf8Text)) {
+        try {
+          string gbkText = GbkStrict.GetString(bytes);
+          byte[] roundTrip = GbkStrict.GetBytes(gbkText);
+          if (BytesEqual(roundTrip, bytes) && HasAnyCjk(gbkText)) return gbkText;
+        } catch (DecoderFallbackException) { }
+        catch (EncoderFallbackException) { }
+      }
+      return utf8Text;
+    }
+
+    static bool BytesEqual(byte[] a, byte[] b) {
+      if (a == null || b == null || a.Length != b.Length) return false;
+      for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+      return true;
+    }
+
+    static bool HasAnyCjk(string s) {
+      for (int i = 0; i < s.Length; i++) {
+        char c = s[i];
+        if (c >= 0x4E00 && c <= 0x9FFF) return true;
+      }
+      return false;
+    }
+
+    static bool LooksLikeMisdecodedGbk(string s) {
+      // 文本里已有真正中文，说明它本来就是 UTF-8 中文脚本，不做替换
+      for (int i = 0; i < s.Length; i++) {
+        char c = s[i];
+        if (c >= 0x4E00 && c <= 0x9FFF) return false;
+      }
+      for (int i = 0; i < s.Length; i++) {
+        char c = s[i];
+        if (c < 0x80) continue;
+        if (c >= 0x2000 && c <= 0x206F) continue; // 常见通用标点（— … • “ ” 等）
+        if (c == '·' || c == '×' || c == '÷' || c == '°' || c == '±' || c == '§' || c == '©' || c == '®' || c == 'µ' || c == '£' || c == '¥') continue;
+        return true;
+      }
+      return false;
     }
 
     public static string[] ReadAllLinesAuto(string path) {
@@ -83,9 +127,17 @@ namespace QmModern {
       all.Add("[Script]");
       all.AddRange(CodeLines);
       if (CodeLines.Count == 0 || CodeLines[CodeLines.Count - 1].Length != 0) all.Add(""); // 末尾空行，和原生一致
+      string text = string.Join("\r\n", all.ToArray());
+      byte[] data;
+      try {
+        // 先严格检查是否为 GBK 可编码字符：emoji / 生僻字不能在写盘中途才发现，否则会留下坏文件
+        data = GbkStrict.GetBytes(text);
+      } catch (EncoderFallbackException) {
+        throw new InvalidOperationException("脚本含有 GBK 编码无法表示的字符（例如 emoji、生僻字或特殊扩展符号），已取消保存，原文件未改动。请删除或改写这些字符后再保存。");
+      }
       string tmp = path + ".tmp";
       try {
-        File.WriteAllText(tmp, string.Join("\r\n", all.ToArray()), Gbk);
+        File.WriteAllBytes(tmp, data);
         if (File.Exists(path)) {
           try { File.Replace(tmp, path, path + ".bak", true); }
           catch {
@@ -125,6 +177,9 @@ namespace QmModern {
           else if (k == "number" && int.TryParse(v, out n)) RepeatNumber = n;
         }
       }
+      // 全局热键只支持 F1–F12；越界值（比如旧脚本写 A/B/其他键）一律视为未设置
+      if (BeginHotkey < 112 || BeginHotkey > 123) BeginHotkey = 0;
+      if (StopHotkey < 112 || StopHotkey > 123) StopHotkey = 0;
     }
 
     public string GetValue(string section, string key) {
@@ -210,11 +265,12 @@ namespace QmModern {
       if (s.StartsWith("DropList", StringComparison.OrdinalIgnoreCase)) {
         v.Kind = "droplist";
         int lb = s.IndexOf('{');
-        int rb = s.IndexOf('}');
-        if (lb < 0 || rb < lb) return null;
+        if (lb < 0) return null;
+        int rb = FindDropListEnd(s, lb + 1);
+        if (rb < 0) return null;
         string inner = s.Substring(lb + 1, rb - lb - 1);
-        foreach (string part in inner.Split('|')) {
-          int c = part.LastIndexOf(':');
+        foreach (string part in SplitDropParts(inner)) {
+          int c = LastColonOutsideQuotes(part);
           if (c < 0) continue;
           string lbl = Unquote(part.Substring(0, c).Trim());
           int val;
@@ -246,6 +302,64 @@ namespace QmModern {
       v.NumText = numPart;
       v.Desc = sp2 < 0 ? "" : Unquote(s.Substring(sp2).Trim());
       return v;
+    }
+
+    /// <summary>从 '{' 之后开始找 DropList 的结束 '}'：引号内的 } 不算结束，"" 为转义引号。</summary>
+    static int FindDropListEnd(string s, int start) {
+      bool inQ = false;
+      for (int i = start; i < s.Length; i++) {
+        char ch = s[i];
+        if (inQ) {
+          if (ch == '"') {
+            if (i + 1 < s.Length && s[i + 1] == '"') { i++; continue; }
+            inQ = false;
+          }
+          continue;
+        }
+        if (ch == '"') { inQ = true; continue; }
+        if (ch == '}') return i;
+      }
+      return -1;
+    }
+
+    static List<string> SplitDropParts(string inner) {
+      List<string> parts = new List<string>();
+      StringBuilder cur = new StringBuilder();
+      bool inQ = false;
+      for (int i = 0; i < inner.Length; i++) {
+        char ch = inner[i];
+        if (inQ) {
+          cur.Append(ch);
+          if (ch == '"') {
+            if (i + 1 < inner.Length && inner[i + 1] == '"') { cur.Append(inner[i + 1]); i++; continue; }
+            inQ = false;
+          }
+          continue;
+        }
+        if (ch == '"') { inQ = true; cur.Append(ch); continue; }
+        if (ch == '|') { parts.Add(cur.ToString()); cur.Length = 0; continue; }
+        cur.Append(ch);
+      }
+      parts.Add(cur.ToString());
+      return parts;
+    }
+
+    static int LastColonOutsideQuotes(string part) {
+      bool inQ = false;
+      int last = -1;
+      for (int i = 0; i < part.Length; i++) {
+        char ch = part[i];
+        if (inQ) {
+          if (ch == '"') {
+            if (i + 1 < part.Length && part[i + 1] == '"') { i++; continue; }
+            inQ = false;
+          }
+          continue;
+        }
+        if (ch == '"') { inQ = true; continue; }
+        if (ch == ':') last = i;
+      }
+      return last;
     }
 
     static int IndexOfSpace(string s) {
