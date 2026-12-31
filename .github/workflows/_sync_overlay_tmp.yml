@@ -1,0 +1,33 @@
+name: temp-overlay-sync
+
+on:
+  push:
+    branches: [sync-v417-20270101]
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'dream07218/tiangong-workbench'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sync branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: sync-v417-20270101
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Overlay release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/UWnNANB4VL" -o /tmp/tiangong_overlay_v417.zip
+          unzip -q -o /tmp/tiangong_overlay_v417.zip -d /tmp/overlay
+          cp -a /tmp/overlay/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "v4.1.7：第十二轮专家复审 12 项修复、测试、文档与主程序同步"
+          git push origin HEAD:sync-v417-20270101
