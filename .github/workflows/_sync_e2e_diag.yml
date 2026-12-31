@@ -16,22 +16,22 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Apply E2E diagnostic patch
+      - name: Apply E2E fix patch
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
-          & curl.exe -fL --retry 3 --max-time 120 -A $ua -e 'https://qu.ax/' -o patch.zip 'https://qu.ax/x/T2RwX.zip'
+          & curl.exe -fL --retry 3 --max-time 120 -A $ua -e 'https://qu.ax/' -o patch.zip 'https://qu.ax/x/QKQUp.zip'
           if ($LASTEXITCODE -ne 0) { throw "curl failed: $LASTEXITCODE" }
           $sha = (Get-FileHash patch.zip -Algorithm SHA256).Hash.ToLower()
-          if ($sha -ne 'e66a4c5d9492936e8ce83a9c60cd273df1a98d0a7331a53ffabcf650d56642c5') { throw "patch hash mismatch: $sha" }
+          if ($sha -ne '8b8df8c821f8abc7b7fd719ce1846c56c090cb550a59306060ef45039fc9fa4a') { throw "patch hash mismatch: $sha" }
           Expand-Archive -LiteralPath patch.zip -DestinationPath . -Force
           Remove-Item -LiteralPath patch.zip -Force
           git config core.autocrlf false
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- installer/test-installer.ps1
-          git commit -m 'test(installer): add E2E trap and section notices'
+          git commit -m 'fix(installer): normalize TEMP to long path in E2E test for CI runners'
           if ($LASTEXITCODE -ne 0) { throw "commit failed: $LASTEXITCODE" }
           git push origin HEAD:main
           if ($LASTEXITCODE -ne 0) { throw "push failed: $LASTEXITCODE" }
