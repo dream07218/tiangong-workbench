@@ -39,7 +39,15 @@ $script:failCount = 0
 
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { $script:passCount++; Write-Host ("[PASS] {0} {1}" -f $name, $detail) }
-  else { $script:failCount++; Write-Host ("[FAIL] {0} {1}" -f $name, $detail) }
+  else {
+    $script:failCount++
+    Write-Host ("[FAIL] {0} {1}" -f $name, $detail)
+    if ($env:GITHUB_ACTIONS) {
+      $msg = ("{0} :: {1}" -f $name, $detail) -replace "`r?`n", ' '
+      if ($msg.Length -gt 900) { $msg = $msg.Substring(0, 900) }
+      Write-Host ("::error title=E2E_FAIL::{0}" -f $msg)
+    }
+  }
 }
 
 function Invoke-Exe([string]$exe, [string[]]$arguments) {
