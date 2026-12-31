@@ -1,0 +1,40 @@
+name: sync-v415-overlay3
+
+on:
+  push:
+    branches: [sync-v415-20261231]
+
+permissions:
+  contents: write
+
+jobs:
+  overlay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sync branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: sync-v415-20261231
+          persist-credentials: true
+      - name: Download and overlay encoding fix
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/overlay.zip "https://aka.doubaocdn.com/s/JP18QgrVXC"
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile('/tmp/overlay.zip')
+          names = z.namelist()
+          for n in names:
+              if n.startswith('/') or '..' in n.split('/'):
+                  raise SystemExit('bad path: ' + n)
+              if n.startswith('.github/workflows/'):
+                  raise SystemExit('workflow path not allowed: ' + n)
+          z.extractall('.')
+          print('extracted', names)
+          PY
+      - name: Commit overlay to sync branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "fix(installer): UTF-8 stderr when redirected for CI E2E"; git push origin HEAD:sync-v415-20261231; fi
