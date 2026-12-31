@@ -1,0 +1,51 @@
+name: temp-sync-v416
+
+on:
+  push:
+    branches:
+      - sync-v416-20261231
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: sync-v416-20261231
+          fetch-depth: 0
+
+      - name: Overlay snapshot
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/tg.zip "https://aka.doubaocdn.com/s/kEs3T4O62I"
+          python3 - <<'PY'
+          import os, shutil, zipfile
+          count = 0
+          with zipfile.ZipFile('/tmp/tg.zip') as z:
+              for info in z.infolist():
+                  name = info.filename
+                  if name.endswith('/'):
+                      continue
+                  if name.startswith('/') or '..' in name.split('/'):
+                      raise SystemExit('unsafe path: ' + name)
+                  os.makedirs(os.path.dirname(name) or '.', exist_ok=True)
+                  with z.open(info) as src, open(name, 'wb') as dst:
+                      shutil.copyfileobj(src, dst)
+                  count += 1
+          print('overlay files:', count)
+          PY
+          git status --short
+
+      - name: Commit and push to sync branch
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m "chore: sync v4.1.6 source, docs and main executable"
+          git push origin HEAD:sync-v416-20261231
