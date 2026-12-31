@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - name: Fetch last gate log lines
+      - name: Fetch raw log tail
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -24,13 +24,10 @@ jobs:
           $log = (& gh run view 52891330905 --job 163744304095 --log 2>&1 | Out-String)
           $clean = $log -replace "`e\[[0-9;]*m", ''
           $lines = $clean -split "`r?`n"
-          $gate = @($lines | Where-Object { $_ -match '^publish\s+Gate release immutability' })
-          $tail = @($gate | Select-Object -Last 12)
           $k = 0
-          foreach ($l in $tail) {
+          foreach ($l in ($lines | Select-Object -Last 8)) {
             $k++
-            $m = ($l -replace '^publish\s+Gate release immutability[^\t]*\t[^\t]*\t', '') -replace "`r?`n", ' '
-            $m = $m.Trim()
+            $m = ($l -replace "`r?`n", ' ').Trim()
             if ($m.Length -gt 700) { $m = $m.Substring($m.Length - 700) }
-            Write-Host "::notice title=GATE4_$k::$m"
+            Write-Host "::notice title=RAW_$k::$m"
           }
