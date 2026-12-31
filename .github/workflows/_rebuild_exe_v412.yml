@@ -1,0 +1,37 @@
+name: _Rebuild Exe v4.1.2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/_rebuild_exe_v412.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  rebuild:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build main app deterministically
+        shell: pwsh
+        run: ./源码/现代界面/build-app.ps1
+      - name: Commit rebuilt exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- '天工工作台.exe'
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { Write-Host 'exe unchanged'; exit 0 }
+          git commit -m 'chore: 更新 v4.1.2 主程序二进制（确定性构建）'
+          git push https://x-access-token:$env:GH_TOKEN@github.com/${{ github.repository }}.git HEAD:main
