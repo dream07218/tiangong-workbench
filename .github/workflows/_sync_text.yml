@@ -19,20 +19,23 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          $log = New-Object System.Collections.Generic.List[string]
-          function L($m) { $log.Add([string]$m) }
+          function Anno([string]$m) {
+            $one = ($m -replace "`r?`n", ' | ')
+            if ($one.Length -gt 900) { $one = $one.Substring(0, 900) }
+            Write-Host "::error title=diag::$one"
+          }
           try {
             $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
             & curl.exe -fL --retry 3 --max-time 180 -A $ua -e 'https://qu.ax/' -o snap.zip 'https://qu.ax/x/wZ8fN.zip'
-            L "curl exit=$LASTEXITCODE"
+            Anno "curl exit=$LASTEXITCODE"
             $sha = (Get-FileHash snap.zip -Algorithm SHA256).Hash.ToLower()
-            L "sha=$sha"
+            Anno "sha=$sha"
             if ($sha -ne 'bdbe3cd981861cda294c369d7ba8a3c9af1bb1ed92623b1f35457cdb2f6505c7') { throw "snapshot hash mismatch: $sha" }
             $tmp = Join-Path $env:RUNNER_TEMP 'tg_snap_text'
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
             Expand-Archive -LiteralPath snap.zip -DestinationPath $tmp -Force
             Remove-Item -LiteralPath snap.zip -Force
-            L "entries: $((Get-ChildItem -LiteralPath $tmp -Force | Select-Object -ExpandProperty Name) -join ', ')"
+            Anno "entries=$((Get-ChildItem -LiteralPath $tmp -Force | Select-Object -ExpandProperty Name) -join ',')"
             foreach ($entry in Get-ChildItem -LiteralPath $tmp -Force) {
               if ($entry.Name -eq '.github' -or $entry.Name -eq '天工工作台.exe') { continue }
               $dest = Join-Path $PWD $entry.Name
@@ -43,6 +46,7 @@ jobs:
                 Copy-Item -LiteralPath $entry.FullName -Destination $dest -Force
               }
             }
+            Anno 'copy done'
             foreach ($stale in @(
               '脚本库\按键精灵脚本界面演示.Q',
               '脚本库\按键精灵自我介绍.Q',
@@ -51,25 +55,28 @@ jobs:
             )) {
               if (Test-Path -LiteralPath $stale) { Remove-Item -LiteralPath $stale -Force }
             }
+            Anno 'stale cleanup done'
             git config core.autocrlf false
             git config core.quotepath false
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            $st = @(& git status --short 2>&1)
-            L "status lines=$($st.Count)"
-            L ($st | Select-Object -First 20)
-            & git add -A 2>&1 | ForEach-Object { L $_ }
-            L "add exit=$LASTEXITCODE"
-            & git commit -m 'chore: 同步 v4.1.1 源码、文档、脚本、发布说明与许可声明' 2>&1 | ForEach-Object { L $_ }
+            $stOut = @(& git status --short 2>&1)
+            $stExit = $LASTEXITCODE
+            Anno "status exit=$stExit lines=$($stOut.Count) first=$(($stOut | Select-Object -First 3) -join ';')"
+            $addOut = @(& git add -A 2>&1)
+            $addExit = $LASTEXITCODE
+            Anno "add exit=$addExit out=$(($addOut | Select-Object -First 5) -join ';')"
+            $commitOut = @(& git commit -m 'sync v4.1.1 text files' 2>&1)
             $commitExit = $LASTEXITCODE
-            L "commit exit=$commitExit"
+            Anno "commit exit=$commitExit out=$(($commitOut | Select-Object -First 5) -join ';')"
             if ($commitExit -eq 0) {
-              & git push origin HEAD:main 2>&1 | ForEach-Object { L $_ }
-              L "push exit=$LASTEXITCODE"
+              $pushOut = @(& git push origin HEAD:main 2>&1)
+              $pushExit = $LASTEXITCODE
+              Anno "push exit=$pushExit out=$(($pushOut | Select-Object -First 8) -join ';')"
+              if ($pushExit -eq 0) { exit 0 }
             }
+            exit 1
           } catch {
-            L "EXCEPTION: $($_ | Out-String)"
+            Anno "EXCEPTION: $($_ | Out-String)"
+            exit 1
           }
-          $log | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          $log | ForEach-Object { Write-Host $_ }
-          if ($log -match 'push exit=0') { exit 0 } else { exit 1 }
