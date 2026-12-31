@@ -34,7 +34,9 @@ if ($E2ELog) {
   $ep = [IO.Path]::GetFullPath($E2ELog)
   if (-not (Test-Path -LiteralPath $ep)) { throw "找不到 E2E 日志：$ep" }
   $et = [IO.File]::ReadAllText($ep, [Text.Encoding]::UTF8)
-  $m = [regex]::Match($et, 'E2E 结果: PASS (\d+) / FAIL (\d+)')
+  # 优先取非管理员基线口径（管理员环境额外执行 6 项全用户检查，不计入文档基线）
+  $m = [regex]::Match($et, 'E2E 文档基线: PASS (\d+) / FAIL (\d+)')
+  if (-not $m.Success) { $m = [regex]::Match($et, 'E2E 结果: PASS (\d+) / FAIL (\d+)') }
   if (-not $m.Success) { throw 'E2E 日志缺少“E2E 结果: PASS x / FAIL y”汇总。' }
   if ([int]$m.Groups[2].Value -ne 0) { throw "E2E 日志存在 FAIL=$($m.Groups[2].Value)，先修复 E2E 再运行文档门禁。" }
   $E2EPass = [int]$m.Groups[1].Value

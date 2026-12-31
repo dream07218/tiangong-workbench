@@ -392,5 +392,8 @@ finally {
 }
 
 Write-Host ("E2E 结果: PASS {0} / FAIL {1}" -f $script:passCount, $script:failCount)
+# 文档基线固定按非管理员环境的 55 项口径计；管理员环境额外执行 6 项全用户正向检查，但不计入文档基线，避免 CI 与文档计数漂移。
+$docBaseline = if ($isAdmin) { $script:passCount - 6 } else { $script:passCount }
+Write-Host ("E2E 文档基线: PASS {0} / FAIL {1}" -f $docBaseline, $script:failCount)
 if ($script:failCount -gt 0) { exit 1 }
 exit 0
