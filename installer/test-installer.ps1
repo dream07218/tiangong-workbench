@@ -7,6 +7,12 @@ param(
 # 修复安装 → 崩溃恢复（含非法 journal 拒绝）→ 卸载清理 → 全用户正向安装/卸载 → 非管理员拒绝。
 # 通过 DEV_TOOLS 专用环境变量 TIANGONG_TEST_ROOT 把注册表、服务目录、快捷方式和日志重定向到临时沙盒，不会修改真实安装。
 $ErrorActionPreference = 'Stop'
+trap {
+  $m = ("{0} (line {1})" -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber) -replace "`r?`n", ' '
+  if ($m.Length -gt 900) { $m = $m.Substring(0, 900) }
+  Write-Host "::error title=E2E_TRAP::$m"
+  exit 1
+}
 $root = Split-Path -Parent $PSScriptRoot
 $ver = ([IO.File]::ReadAllText((Join-Path $root 'VERSION'))).Trim()
 if (-not $Setup) {
@@ -136,10 +142,12 @@ try {
   $menuLnk = Join-Path $sandbox 'shortcuts\programs\天工工作台\天工工作台.lnk'
   $gbk = [Text.Encoding]::GetEncoding(936)
 
+  Write-Host '::notice title=E2E_SECTION::section 0'
   # ---------- 0. GUI smoke：依次构造/释放安装、卸载、高对比度安装/卸载窗体（仅 DevTools 可用） ----------
   $code = Invoke-Exe $Setup @('--ui-smoke')
   Check '图形安装/卸载向导构造与高对比度 smoke' ($code -eq 0) "exit=$code"
 
+  Write-Host '::notice title=E2E_SECTION::section 1'
   # ---------- 1. 全新安装（冲突快捷方式备份、特殊路径、日志） ----------
   $app1 = Join-Path $work '应用 100% & 测试'
   $appExe1 = Join-Path $app1 '天工工作台.exe'
@@ -172,6 +180,7 @@ try {
   $appLog = Join-Path $env:LOCALAPPDATA 'TianGong\logs\app.log'
   Check '主程序日志写入 %LOCALAPPDATA%\\TianGong\\logs' (Test-Path -LiteralPath $appLog)
 
+  Write-Host '::notice title=E2E_SECTION::section 1b'
   # ---------- 1b. 故障注入：注册表写入后强制失败，验证文件/清单/快捷方式/注册表完整回滚 ----------
   $faultApp = Join-Path $work '故障回滚 100% & 应用'
   $env:TIANGONG_TEST_FAULT = 'after-registry'
@@ -186,6 +195,7 @@ try {
   $deskTargetAfterFault = if (Test-Path -LiteralPath $targetFile) { [IO.File]::ReadAllText($targetFile, [Text.Encoding]::UTF8).Trim() } else { '' }
   Check '故障回滚恢复注册表与快捷方式原状态' ($locAfterFault -and ($deskTargetAfterFault -ieq $appExe1) -and (Test-Path -LiteralPath $menuLnk)) "regLoc=$($regAfterFault.InstallLocation) lnk=$deskTargetAfterFault"
 
+  Write-Host '::notice title=E2E_SECTION::section 2'
   # ---------- 2. 升级安装：保留用户修改/新增的脚本 ----------
   $official = Get-ChildItem -LiteralPath (Join-Path $app1 '脚本库') -Filter '*.Q' -File | Sort-Object Name | Select-Object -First 1
   $marker = "`r`n// e2e-user-edit-marker`r`n"
@@ -199,6 +209,7 @@ try {
   Check '升级保留用户新增的自定义脚本' (Test-Path -LiteralPath $custom)
   Check '升级后桌面快捷方式未受影响' (Test-Path -LiteralPath $deskLnk)
 
+  Write-Host '::notice title=E2E_SECTION::section 3'
   # ---------- 3. 修复安装：恢复被改动的官方脚本，保留用户新增文件 ----------
   $code = Invoke-Exe $Setup @('--silent-install', $app1, '--no-desktop', '--repair')
   Check '修复安装返回 0' ($code -eq 0) "exit=$code"
@@ -208,6 +219,7 @@ try {
   $st2 = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest2.txt')
   Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 36) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
 
+  Write-Host '::notice title=E2E_SECTION::section 4'
   # ---------- 4. 崩溃恢复：非法 journal 拒绝；合法 journal 回滚文件并清理临时目录 ----------
   $unsafeDir = Join-Path $work 'unsafe_target'
   New-Item -ItemType Directory -Force -Path $unsafeDir | Out-Null
@@ -238,6 +250,7 @@ try {
   Check '崩溃恢复完成后删除恢复日志' (-not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
   Check '崩溃恢复不影响正常安装的程序与清单' ((Test-Path -LiteralPath $appExe1) -and (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')))
 
+  Write-Host '::notice title=E2E_SECTION::section 5'
   # ---------- 5. 卸载：只删清单内未改动文件，恢复用户快捷方式，自清理助手/日志 ----------
   $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app1)
   Check '静默卸载返回 0' ($code -eq 0) "exit=$code"
@@ -251,6 +264,7 @@ try {
   $appLogLeft = Test-Path -LiteralPath $appLog
   Check '卸载后延迟自清理服务目录（助手、修复入口、日志）' ((-not $serviceLeft) -and (-not $logsLeft) -and (-not $appLogLeft)) "service=$serviceLeft logs=$logsLeft appLog=$appLogLeft"
 
+  Write-Host '::notice title=E2E_SECTION::section 6'
   # ---------- 6. 全用户安装/卸载正向流程（管理员；沙盒 HKLM 测试键） ----------
   if ($isAdmin) {
     $au = Join-Path $work '全用户 100% & 应用'
@@ -267,6 +281,7 @@ try {
     Write-Host '[SKIP] 当前进程非管理员，跳过全用户正向用例'
   }
 
+  Write-Host '::notice title=E2E_SECTION::section 7'
   # ---------- 7. 非管理员执行 --all-users 应被拒绝且不落盘 ----------
   # 在管理员环境通过 DEV_TOOLS 专用开关模拟非管理员，保证 CI 不再跳过该用例；生产构建不包含该开关。
   $na = Join-Path $work 'nonadmin_app'
