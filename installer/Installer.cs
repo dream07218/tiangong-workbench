@@ -18,18 +18,18 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.6 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.7 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.6 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.7 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.1.6.0")]
-[assembly: AssemblyFileVersion("4.1.6.0")]
-[assembly: AssemblyInformationalVersion("4.1.6")]
+[assembly: AssemblyVersion("4.1.7.0")]
+[assembly: AssemblyFileVersion("4.1.7.0")]
+[assembly: AssemblyInformationalVersion("4.1.7")]
 
 namespace TianGongSetup
 {
@@ -74,7 +74,7 @@ namespace TianGongSetup
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.1.6";
+    public const string AppVersion = "4.1.7";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";
@@ -240,34 +240,119 @@ namespace TianGongSetup
       return ExpectedServiceDir(AllUsersMode);
     }
 
-    // 全用户模式下把服务目录 ACL 收紧为：仅 Administrators / SYSTEM 可写，普通 Users 仅可读取和执行
-    // （程序目录对 Users 只读是必要的；服务目录若完全拒绝 Users 读取，普通用户启动时检查日志/副本会出现拒绝访问），
-    // 同时仍防止低权限用户篡改恢复日志、卸载助手或 setup 副本后借下一次管理员操作提权。
-    static void HardenAllUsersServiceDir()
+    // 全用户模式下把服务目录 ACL 收紧为：仅 Administrators / SYSTEM 可写，普通 Users 仅可读取和执行。
+    // 关键安全要求：必须从空白 ACL 重建（不能只在旧 ACL 上追加规则），并校验目录所有者可信、拒绝重解析点；
+    // 否则普通用户可抢先在 C:\ProgramData 下创建同名目录，保留所有者/显式 ACE/伪造恢复日志形成提权链。
+    static FileSystemSecurity BuildFreshServiceSecurity(bool directory)
     {
-      if (!AllUsersMode || !IsAdministrator()) return;
-      ApplyServiceDirAcl(ServiceDir());
-    }
-
-    // 抽出供 DEV_TOOLS 非管理员直接断言 ACL 规则（生产路径只经 HardenAllUsersServiceDir 调用）
-    static void ApplyServiceDirAcl(string dir)
-    {
-      Directory.CreateDirectory(dir);
-      DirectorySecurity sec = Directory.GetAccessControl(dir);
+      FileSystemSecurity sec = directory ? (FileSystemSecurity)new DirectorySecurity() : new FileSecurity();
       sec.SetAccessRuleProtection(true, false);
       SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
       SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
       SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-      InheritanceFlags inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+      InheritanceFlags inh = directory ? (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit) : InheritanceFlags.None;
       sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
       sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
       sec.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute, inh, PropagationFlags.None, AccessControlType.Allow));
-      Directory.SetAccessControl(dir, sec);
+      return sec;
+    }
+
+    static bool IsTrustedServiceOwner(string path)
+    {
+      try
+      {
+        DirectorySecurity sec = Directory.GetAccessControl(path, AccessControlSections.Owner);
+        SecurityIdentifier owner = (SecurityIdentifier)sec.GetOwner(typeof(SecurityIdentifier));
+        SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+        SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        if (owner == null) return false;
+        if (owner.Equals(admins) || owner.Equals(system)) return true;
+        // 无 UAC/内置管理员等环境由管理员本人创建目录时所有者可能是当前提升账户，也属于可信管理员所有者
+        try {
+          using (WindowsIdentity me = WindowsIdentity.GetCurrent()) {
+            if (me != null && me.User != null && owner.Equals(me.User)) return IsAdministrator();
+          }
+        } catch { }
+        return false;
+      }
+      catch { return false; }
+    }
+
+    static void ApplyFreshAclToTree(string path)
+    {
+      if (File.Exists(path) && !Directory.Exists(path))
+      {
+        FileAttributes fa = File.GetAttributes(path);
+        if ((fa & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidOperationException("服务目录内不能包含重解析点（junction/symlink）：" + path);
+        File.SetAccessControl(path, (FileSecurity)BuildFreshServiceSecurity(false));
+        return;
+      }
+      if (!Directory.Exists(path)) return;
+      if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        throw new InvalidOperationException("服务目录内不能包含重解析点（junction/symlink）：" + path);
+      Directory.SetAccessControl(path, (DirectorySecurity)BuildFreshServiceSecurity(true));
+      string[] entries = Directory.GetFileSystemEntries(path);
+      for (int i = 0; i < entries.Length; i++) ApplyFreshAclToTree(entries[i]);
+    }
+
+    // 抽出供 DEV_TOOLS 非管理员直接断言 ACL 规则（生产路径全用户仅经 EnsureSecureAllUsersServiceDir 调用）
+    static void ApplyServiceDirAcl(string dir)
+    {
+      if (!Directory.Exists(dir))
+      {
+        Directory.CreateDirectory(dir, (DirectorySecurity)BuildFreshServiceSecurity(true));
+      }
+      Directory.SetAccessControl(dir, (DirectorySecurity)BuildFreshServiceSecurity(true));
+    }
+
+    static void CreateSecureDirectory(string dir)
+    {
+      if (Directory.Exists(dir)) return;
+      Directory.CreateDirectory(dir, (DirectorySecurity)BuildFreshServiceSecurity(true));
+      if (!IsTrustedServiceOwner(dir))
+        throw new InvalidOperationException("服务目录创建后所有者不可信（应由 Administrators/SYSTEM 所有）：" + dir);
+      Directory.SetAccessControl(dir, (DirectorySecurity)BuildFreshServiceSecurity(true));
+    }
+
+    static void EnsureSecureAllUsersServiceDir(bool includeWork)
+    {
+      if (!AllUsersMode || !IsAdministrator()) return;
+      string svc = ServiceDir();
+      if (File.Exists(svc) && !Directory.Exists(svc))
+        throw new InvalidOperationException("服务目录路径被文件占用，已拒绝继续：" + svc);
+      if (Directory.Exists(svc))
+      {
+        if ((File.GetAttributes(svc) & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidOperationException("服务目录不能是重解析点（junction/symlink）：" + svc);
+        if (!IsTrustedServiceOwner(svc))
+          throw new InvalidOperationException("服务目录已存在但所有者不可信（必须为 Administrators 或 SYSTEM）：" + svc + "。请管理员检查并清理该目录后重试。");
+        ApplyFreshAclToTree(svc);
+      }
+      else
+      {
+        CreateSecureDirectory(svc);
+      }
+      if (!includeWork) return;
+      string work = WorkRoot();
+      if (Directory.Exists(work))
+      {
+        if ((File.GetAttributes(work) & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidOperationException("服务目录工作区不能是重解析点（junction/symlink）：" + work);
+        if (!IsTrustedServiceOwner(work))
+          throw new InvalidOperationException("服务目录工作区所有者不可信（必须为 Administrators 或 SYSTEM）：" + work);
+        ApplyFreshAclToTree(work);
+      }
+      else
+      {
+        CreateSecureDirectory(work);
+      }
+      Directory.SetAccessControl(svc, (DirectorySecurity)BuildFreshServiceSecurity(true));
     }
 
     // 暂存与崩溃恢复备份统一放在服务目录的 work 子目录，不再依赖当前用户的 %TEMP%：
     // 全用户安装提权后与普通用户处于不同账户上下文，跨管理员账户恢复时也能读到同一份日志与备份；
-    // 服务目录 ACL 收紧后，低权限用户也无法伪造备份/恢复日志来影响下一次管理员安装。
+    // 服务目录与工作区在读取任何恢复日志之前先完成所有者校验与全新 DACL 重建。
     public static string WorkRoot()
     {
       return Path.Combine(ServiceDir(), "work");
@@ -276,7 +361,11 @@ namespace TianGongSetup
     public static void PrepareServiceDirectory()
     {
       string svc = ServiceDir();
-      if (AllUsersMode && IsAdministrator()) HardenAllUsersServiceDir();
+      if (AllUsersMode && IsAdministrator())
+      {
+        EnsureSecureAllUsersServiceDir(true);
+        return;
+      }
       Directory.CreateDirectory(svc);
       if ((File.GetAttributes(svc) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("服务目录不能是重解析点（junction/symlink）：" + svc);
@@ -284,7 +373,6 @@ namespace TianGongSetup
       Directory.CreateDirectory(work);
       if ((File.GetAttributes(work) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("服务目录工作区不能是重解析点（junction/symlink）：" + work);
-      if (AllUsersMode && IsAdministrator()) ApplyServiceDirAcl(work);
     }
 
     static void TryDeleteEmptyWorkRoot()
@@ -903,7 +991,10 @@ namespace TianGongSetup
       {
         if (!File.Exists(src)) return false;
         Directory.CreateDirectory(Path.GetDirectoryName(dst));
-        File.Copy(src, dst, true);
+        string tmp = dst + ".tmp";
+        File.Copy(src, tmp, true);
+        if (File.Exists(dst)) { try { File.SetAttributes(dst, FileAttributes.Normal); File.Delete(dst); } catch { } }
+        File.Move(tmp, dst);
         return true;
       }
       catch { return false; }
@@ -918,12 +1009,15 @@ namespace TianGongSetup
       string marker = Path.Combine(snapshotDir, tag + ".state");
       if (File.Exists(side))
       {
-        File.Copy(side, Path.Combine(snapshotDir, tag + ".bak"), true);
-        File.WriteAllText(marker, "present", new UTF8Encoding(false));
+        string bakSnap = Path.Combine(snapshotDir, tag + ".bak");
+        File.Copy(side, bakSnap + ".tmp", true);
+        if (File.Exists(bakSnap)) { try { File.SetAttributes(bakSnap, FileAttributes.Normal); File.Delete(bakSnap); } catch { } }
+        File.Move(bakSnap + ".tmp", bakSnap);
+        WriteTextDurableAtomic(marker, "present");
       }
       else
       {
-        File.WriteAllText(marker, "absent", new UTF8Encoding(false));
+        WriteTextDurableAtomic(marker, "absent");
       }
     }
 
@@ -1023,7 +1117,28 @@ namespace TianGongSetup
           }
         }
       }
-      File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+      byte[] bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
+      string tmp = path + ".tmp";
+      using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+      {
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(true);
+      }
+      if (File.Exists(path)) { try { File.SetAttributes(path, FileAttributes.Normal); File.Delete(path); } catch { } }
+      File.Move(tmp, path);
+    }
+
+    static void WriteTextDurableAtomic(string path, string text)
+    {
+      string tmp = path + ".tmp";
+      byte[] bytes = new UTF8Encoding(false).GetBytes(text ?? "");
+      using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+      {
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(true);
+      }
+      if (File.Exists(path)) { try { File.SetAttributes(path, FileAttributes.Normal); File.Delete(path); } catch { } }
+      File.Move(tmp, path);
     }
 
     static bool RestoreRegistryState(string backup)
@@ -1105,10 +1220,36 @@ namespace TianGongSetup
     {
       Directory.CreateDirectory(ServiceDir());
       string jp = JournalPath();
+      if (File.Exists(jp))
+        throw new InvalidOperationException("存在尚未完成的恢复日志，拒绝覆盖：" + jp);
       string tmp = jp + ".tmp";
-      File.WriteAllLines(tmp, new string[] { dir, backup, staging ?? "" }, Encoding.UTF8);
-      if (File.Exists(jp)) { File.SetAttributes(jp, FileAttributes.Normal); File.Delete(jp); }
-      File.Move(tmp, jp);
+      byte[] data = new UTF8Encoding(false).GetBytes(dir + "\r\n" + backup + "\r\n" + (staging ?? "") + "\r\n");
+      using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+      {
+        fs.Write(data, 0, data.Length);
+        fs.Flush(true); // 必须先把元数据与内容刷到磁盘，再原子改名；否则断电可能丢失/截断恢复日志
+      }
+      try
+      {
+        if (File.Exists(jp))
+          throw new InvalidOperationException("存在尚未完成的恢复日志，拒绝覆盖：" + jp);
+        File.Move(tmp, jp);
+      }
+      catch
+      {
+        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        throw;
+      }
+    }
+
+    static void AppendLineDurable(string path, string line)
+    {
+      byte[] data = Encoding.UTF8.GetBytes((line ?? "") + "\n");
+      using (FileStream fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+      {
+        fs.Write(data, 0, data.Length);
+        fs.Flush(true);
+      }
     }
 
     static bool DeleteJournal()
@@ -1140,14 +1281,54 @@ namespace TianGongSetup
     {
       if (!createdSet.Add(rel)) return;
       createdFiles.Add(rel);
-      File.AppendAllText(Path.Combine(backup, "__created.txt"), rel + "\n", Encoding.UTF8);
+      AppendLineDurable(Path.Combine(backup, "__created.txt"), rel);
     }
 
     static void AppendCreatedDir(string backup, List<string> createdDirs, HashSet<string> createdDirSet, string rel)
     {
       if (string.IsNullOrEmpty(rel) || !createdDirSet.Add(rel)) return;
       createdDirs.Add(rel);
-      File.AppendAllText(Path.Combine(backup, "__created_dirs.txt"), rel + "\n", Encoding.UTF8);
+      AppendLineDurable(Path.Combine(backup, "__created_dirs.txt"), rel);
+    }
+
+    /// <summary>普通文件备份：先复制到 backup\__tmp 下的临时文件并计算哈希、记录到 __files.sha256，再原子移动到最终备份路径。
+    /// 回滚时只有哈希校验通过才允许覆盖原文件；备份中途断开不会把半截备份当成原件恢复。</summary>
+    static void BackupNamedFileForRollback(string src, string backup, string rel)
+    {
+      string tmpDir = Path.Combine(backup, "__tmp");
+      Directory.CreateDirectory(tmpDir);
+      string part = Path.Combine(tmpDir, Guid.NewGuid().ToString("N") + ".part");
+      File.Copy(src, part, true);
+      File.SetAttributes(part, FileAttributes.Normal);
+      string hash = Sha256File(part);
+      AppendLineDurable(Path.Combine(backup, "__files.sha256"), rel + "\t" + hash);
+      string b = Path.Combine(backup, rel);
+      Directory.CreateDirectory(Path.GetDirectoryName(b));
+      if (File.Exists(b)) { try { File.SetAttributes(b, FileAttributes.Normal); File.Delete(b); } catch { } }
+      File.Move(part, b);
+    }
+
+    static void BackupFileForRollback(string src, string backup, string rel)
+    {
+      BackupNamedFileForRollback(src, backup, rel);
+    }
+
+    static Dictionary<string, string> ReadBackupHashes(string backup, out bool hasManifest)
+    {
+      Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      string p = Path.Combine(backup, "__files.sha256");
+      hasManifest = File.Exists(p);
+      if (!hasManifest) return map;
+      foreach (string raw in File.ReadAllLines(p, Encoding.UTF8))
+      {
+        string line = raw ?? "";
+        int tab = line.IndexOf('\t');
+        if (tab <= 0 || tab >= line.Length - 1) continue;
+        string rel = NormalizeRel(line.Substring(0, tab));
+        string hash = line.Substring(tab + 1).Trim().ToLowerInvariant();
+        if (rel != null && hash.Length == 64) map[rel] = hash;
+      }
+      return map;
     }
 
     // 逐级创建并登记新目录（相对安装根目录，安装根目录本身用 __created_root.txt 单独记录），供回滚删除空目录避免残留。
@@ -1191,13 +1372,29 @@ namespace TianGongSetup
       if (existed)
       {
         string b = Path.Combine(backup, backupName);
-        File.Copy(src, b, true);
-        File.SetAttributes(b, FileAttributes.Normal);
-        File.WriteAllText(Path.Combine(backup, markerName), "existed\n" + Sha256File(b) + "\n", new UTF8Encoding(false));
+        string tmpDir = Path.Combine(backup, "__tmp");
+        Directory.CreateDirectory(tmpDir);
+        string part = Path.Combine(tmpDir, Guid.NewGuid().ToString("N") + ".part");
+        File.Copy(src, part, true);
+        File.SetAttributes(part, FileAttributes.Normal);
+        string hash = Sha256File(part);
+        if (File.Exists(b)) { try { File.SetAttributes(b, FileAttributes.Normal); File.Delete(b); } catch { } }
+        File.Move(part, b);
+        using (FileStream fs = new FileStream(Path.Combine(backup, markerName), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+          byte[] data = new UTF8Encoding(false).GetBytes("existed\n" + hash + "\n");
+          fs.Write(data, 0, data.Length);
+          fs.Flush(true);
+        }
       }
       else
       {
-        File.WriteAllText(Path.Combine(backup, markerName), "absent\n", new UTF8Encoding(false));
+        using (FileStream fs = new FileStream(Path.Combine(backup, markerName), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+          byte[] data = new UTF8Encoding(false).GetBytes("absent\n");
+          fs.Write(data, 0, data.Length);
+          fs.Flush(true);
+        }
       }
     }
 
@@ -1261,6 +1458,8 @@ namespace TianGongSetup
         // 2. 恢复被覆盖/替换的原文件（备份根目录下非 __ 开头的文件按相对路径映射）
         if (Directory.Exists(backup))
         {
+          bool hasBackupManifest;
+          Dictionary<string, string> backupHashes = ReadBackupHashes(backup, out hasBackupManifest);
           string backupFull = Path.GetFullPath(backup).TrimEnd('\\') + "\\";
           string[] backed = Directory.GetFiles(backup, "*", SearchOption.AllDirectories);
           for (int i = 0; i < backed.Length; i++)
@@ -1270,6 +1469,19 @@ namespace TianGongSetup
             try { if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) continue; } catch { continue; }
             string rel = full.Substring(backupFull.Length);
             if (rel.StartsWith("__", StringComparison.Ordinal)) continue;
+            if (hasBackupManifest)
+            {
+              string expectedHash;
+              if (!backupHashes.TryGetValue(rel, out expectedHash))
+              { fail("备份缺少完整性校验记录，拒绝覆盖原文件: " + rel); continue; }
+              try
+              {
+                string actualHash = Sha256File(full);
+                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                { fail("备份文件 SHA256 校验失败，拒绝覆盖原文件: " + rel); continue; }
+              }
+              catch (Exception ex) { fail("校验备份文件失败 " + rel + " :: " + ex.Message); continue; }
+            }
             string dest = Path.Combine(dir, rel);
             try
             {
@@ -1288,9 +1500,23 @@ namespace TianGongSetup
         {
           if (File.Exists(mb))
           {
-            Directory.CreateDirectory(dir);
-            if (File.Exists(manifestPath)) { try { File.SetAttributes(manifestPath, FileAttributes.Normal); } catch { } }
-            File.Copy(mb, manifestPath, true);
+            bool hasHashManifest;
+            Dictionary<string, string> manifestHashes = ReadBackupHashes(backup, out hasHashManifest);
+            bool verified = true;
+            if (hasHashManifest)
+            {
+              string expectedManifestHash;
+              if (!manifestHashes.TryGetValue("__manifest.tsv", out expectedManifestHash))
+              { fail("安装清单备份缺少完整性校验记录"); verified = false; }
+              else if (!string.Equals(Sha256File(mb), expectedManifestHash, StringComparison.OrdinalIgnoreCase))
+              { fail("安装清单备份 SHA256 校验失败"); verified = false; }
+            }
+            if (verified)
+            {
+              Directory.CreateDirectory(dir);
+              if (File.Exists(manifestPath)) { try { File.SetAttributes(manifestPath, FileAttributes.Normal); } catch { } }
+              File.Copy(mb, manifestPath, true);
+            }
           }
           else if (File.Exists(manifestPath))
           {
@@ -1351,22 +1577,33 @@ namespace TianGongSetup
       return failures.Count == 0;
     }
 
-    /// <summary>上次安装被强制终止/断电后，下次启动时按日志回滚；恢复不完整时保留日志与备份，不吞错。</summary>
-    public static void RecoverPendingInstall()
+    public static string LastRecoveryError = "";
+
+    /// <summary>上次安装被强制终止/断电后，下次启动时按日志回滚；恢复不完整时保留日志与备份并返回 false，调用方必须停止本次安装/卸载。</summary>
+    public static bool RecoverPendingInstall()
     {
+      LastRecoveryError = "";
       string jp = JournalPath();
-      if (!File.Exists(jp)) return;
+      if (!File.Exists(jp)) return true;
       try
       {
-        if (AllUsersMode && IsAdministrator())
-        {
-          try { HardenAllUsersServiceDir(); } catch (Exception ex) { Log("恢复前收紧服务目录 ACL 失败: " + ex.Message); }
-        }
+        // 读取任何恢复日志之前先验证并重建服务目录安全边界（全用户模式会校验所有者、拒绝重解析点、清空旧 ACE）
+        PrepareServiceDirectory();
         string[] lines = File.ReadAllLines(jp, Encoding.UTF8);
-        if (lines.Length < 2) { DeleteJournal(); return; }
+        if (lines.Length < 2)
+        {
+          LastRecoveryError = "恢复日志已损坏（内容不完整），已保留日志与备份现场：" + jp;
+          Log(LastRecoveryError + "，请管理员检查后再继续");
+          return false;
+        }
         string dir;
         try { dir = NormalizeDir(lines[0]); }
-        catch (Exception ex) { Log("忽略无效恢复日志（安装目录）: " + ex.Message); DeleteJournal(); return; }
+        catch (Exception ex)
+        {
+          LastRecoveryError = "恢复日志已损坏（安装目录无效）：" + ex.Message + "；已保留日志与备份现场：" + jp;
+          Log(LastRecoveryError);
+          return false;
+        }
         string backupRaw = lines[1];
         string stagingRaw = lines.Length >= 3 ? lines[2] : "";
         string backupFull;
@@ -1374,7 +1611,8 @@ namespace TianGongSetup
         {
           Log("忽略不安全恢复日志（备份路径不在服务目录 work 下或名称无效）：" + backupRaw);
           DeleteJournal();
-          return;
+          TryDeleteEmptyWorkRoot();
+          return true;
         }
         if (!string.IsNullOrEmpty(stagingRaw))
         {
@@ -1387,19 +1625,32 @@ namespace TianGongSetup
         if (RollbackCore(dir, backupFull, out err))
         {
           Log("已恢复上次中断的安装: " + dir);
+          bool backupGone = !Directory.Exists(backupFull);
+          if (!backupGone)
+          {
+            try { Directory.Delete(backupFull, true); backupGone = !Directory.Exists(backupFull); }
+            catch (Exception ex) { Log("删除恢复备份失败: " + ex.Message); }
+          }
           if (DeleteJournal())
           {
-            try { Directory.Delete(backupFull, true); } catch (Exception ex) { Log("删除恢复备份失败: " + ex.Message); }
+            if (!backupGone) Log("恢复完成但备份目录未能清理（已删除恢复日志）: " + backupFull);
             TryDeleteEmptyWorkRoot();
+            return true;
           }
-          else Log("恢复完成但无法删除恢复日志，已保留备份供下次重试: " + backupFull);
+          LastRecoveryError = "恢复已完成但无法删除恢复日志：" + jp;
+          Log(LastRecoveryError);
+          return false;
         }
-        else
-        {
-          Log("恢复中断安装未完整完成，已保留恢复日志与备份: " + dir + " :: " + err);
-        }
+        LastRecoveryError = "恢复中断安装未完整完成，已保留回滚日志与备份: " + dir + " :: " + err;
+        Log(LastRecoveryError);
+        return false;
       }
-      catch (Exception ex) { Log("恢复中断安装失败: " + ex.Message); }
+      catch (Exception ex)
+      {
+        LastRecoveryError = "恢复中断安装失败，已保留恢复日志与现场: " + ex.Message;
+        Log(LastRecoveryError);
+        return false;
+      }
     }
     // ---------- Install ----------
     static string RelativeToDir(string dir, string full)
@@ -1419,7 +1670,9 @@ namespace TianGongSetup
       if (AllUsersMode && !IsAdministrator())
         throw new InvalidOperationException("全用户安装需要管理员权限，请右键以管理员身份运行安装程序后再使用 --all-users。");
       EnsureSingleInstance();
-      RecoverPendingInstall();
+      if (!RecoverPendingInstall())
+        throw new InvalidOperationException("上次中断的安装尚未恢复完成，已停止本次安装："
+          + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理恢复日志后重试。" : LastRecoveryError));
       string dir = NormalizeDir(rawDir);
       Log("开始安装: " + dir + " desktop=" + desktopShortcut + " repair=" + repairMode);
       if (File.Exists(dir)) throw new InvalidOperationException("该路径是一个文件，请选择文件夹。");
@@ -1584,7 +1837,7 @@ namespace TianGongSetup
 
         Directory.CreateDirectory(backup);
         string manifestBackup = Path.Combine(backup, "__manifest.tsv");
-        if (File.Exists(manifestPath)) File.Copy(manifestPath, manifestBackup, true);
+        if (File.Exists(manifestPath)) BackupNamedFileForRollback(manifestPath, backup, "__manifest.tsv");
 
         // 卸载助手与修复安装入口放在安装目录之外，卸载时才能真正同步删除整个安装目录
         string uninstPath = UninstallerExePath();
@@ -1655,9 +1908,7 @@ namespace TianGongSetup
             string b = Path.Combine(backup, rel);
             if (File.Exists(dest))
             {
-              Directory.CreateDirectory(Path.GetDirectoryName(b));
-              File.Copy(dest, b, true);
-              File.SetAttributes(b, FileAttributes.Normal);
+              BackupFileForRollback(dest, backup, rel);
             }
             EnsureDirTracked(Path.GetDirectoryName(dest), dir, backup, createdDirs, createdDirSet);
             if (File.Exists(dest)) { try { File.SetAttributes(dest, FileAttributes.Normal); } catch { } }
@@ -1706,16 +1957,48 @@ namespace TianGongSetup
             {
               if (string.Equals(Sha256File(dest), kv.Value, StringComparison.OrdinalIgnoreCase))
               {
-                string b = Path.Combine(backup, rel);
-                Directory.CreateDirectory(Path.GetDirectoryName(b));
-                File.Copy(dest, b, true);
-                File.SetAttributes(b, FileAttributes.Normal);
+                BackupFileForRollback(dest, backup, rel);
                 File.SetAttributes(dest, FileAttributes.Normal);
                 File.Delete(dest);
                 Log("移除旧版官方文件: " + rel);
               }
             }
             catch (Exception ex) { Log("清理旧文件失败 " + rel + " :: " + ex.Message); }
+          }
+        }
+
+        // 记录旧版官方脚本模板哈希，供首次启动时认领“旧版播种但无 .tg-seeded.tsv 记录”的用户副本
+        InstallManifest legacySource = relocating && prevManifest != null ? prevManifest : oldManifest;
+        if (legacySource != null)
+        {
+          string scriptPrefix = "脚本库\\";
+          SortedDictionary<string, string> legacyEntries = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+          foreach (KeyValuePair<string, string> kv in legacySource.Files)
+          {
+            if (!kv.Key.StartsWith(scriptPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+            string sub = kv.Key.Substring(scriptPrefix.Length);
+            string fileName = Path.GetFileName(sub);
+            if (fileName.StartsWith(".", StringComparison.Ordinal)) continue; // 跳过播种表/墓碑/历史哈希等元数据
+            string key = sub.Replace('\\', '/');
+            if (key.Length > 0 && kv.Value.Length == 64) legacyEntries[key] = kv.Value.ToLowerInvariant();
+          }
+          if (legacyEntries.Count > 0)
+          {
+            string legacyRel = "脚本库\\.tg-legacy-hashes.tsv";
+            string legacyPath = Path.Combine(dir, legacyRel);
+            bool legacyExisted = File.Exists(legacyPath);
+            if (legacyExisted) BackupFileForRollback(legacyPath, backup, legacyRel);
+            EnsureDirTracked(Path.GetDirectoryName(legacyPath), dir, backup, createdDirs, createdDirSet);
+            StringBuilder lsb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kv in legacyEntries) lsb.Append(kv.Key).Append('\t').Append(kv.Value).Append('\n');
+            byte[] ldata = new UTF8Encoding(false).GetBytes(lsb.ToString());
+            using (FileStream fs = new FileStream(legacyPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+              fs.Write(ldata, 0, ldata.Length);
+              fs.Flush(true);
+            }
+            if (!legacyExisted) AppendCreatedFile(backup, createdFiles, createdFileSet, legacyRel);
+            newManifest.Files[legacyRel] = Sha256File(legacyPath);
           }
         }
 
@@ -1781,7 +2064,12 @@ namespace TianGongSetup
           throw new InvalidOperationException("模拟测试故障：注册表写入后中断");
 #endif
 
-        // 安装到新目录时清理旧位置的官方文件（用户文件保留）
+        if (!DeleteJournal())
+          throw new InvalidOperationException("安装已完成但无法删除恢复日志，将按未完成处理并保留备份：" + JournalPath());
+        rollbackNeeded = false;
+
+        // 提交完成后再清理旧位置的官方文件（用户文件保留）：即使这里失败或中途断电，新安装与旧目录都可继续使用，
+        // 不会出现“旧目录已删但注册表回滚到旧目录”的不可恢复状态。
         if (relocating && Directory.Exists(prevDir) && File.Exists(Path.Combine(prevDir, ManifestName)))
         {
           try
@@ -1790,12 +2078,9 @@ namespace TianGongSetup
             RemoveManifestFiles(prevDir, null, out kept);
             Log("已清理旧安装目录: " + prevDir + " 保留用户文件=" + kept);
           }
-          catch (Exception ex) { Log("清理旧安装目录失败: " + ex.Message); }
+          catch (Exception ex) { Log("清理旧安装目录失败（新安装已成功，可在旧目录手动删除残留官方文件）: " + ex.Message); }
         }
 
-        if (!DeleteJournal())
-          throw new InvalidOperationException("安装已完成但无法删除恢复日志，将按未完成处理并保留备份：" + JournalPath());
-        rollbackNeeded = false;
         Log("安装完成: " + dir + " 文件=" + newManifest.Files.Count + " 保留用户脚本=" + preservedScripts + " 迁移用户脚本=" + migratedScripts + " 修复=" + repairMode);
         if (progress != null)
         {
@@ -2098,7 +2383,11 @@ namespace TianGongSetup
           if (string.IsNullOrEmpty(dir)) { SafeError("未找到天工工作台的安装位置。"); return 2; }
           string lockErr;
           if (!TryAcquireSingleInstance(out lockErr)) { SafeError(lockErr); return 1; }
-          RecoverPendingInstall();
+          if (!RecoverPendingInstall())
+          {
+            SafeError("上次中断的安装尚未恢复完成（回滚日志与备份已保留），无法卸载：" + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理回滚日志后重试。" : LastRecoveryError));
+            return 1;
+          }
           Uninstall(dir, null);
           return 0;
         }
@@ -2135,7 +2424,11 @@ namespace TianGongSetup
           MessageBox.Show(guiLockErr, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return 1;
         }
-        RecoverPendingInstall();
+        if (!RecoverPendingInstall())
+        {
+          MessageBox.Show("上次中断的安装尚未恢复完成，无法打开卸载向导：\n\n" + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理恢复日志后重试。" : LastRecoveryError), AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+          return 1;
+        }
         Application.Run(new InstallerForm(true, dir));
         return 0;
       }
@@ -2161,7 +2454,16 @@ namespace TianGongSetup
 #if DEV_TOOLS
       if (args.Length >= 2 && args[0] == "--test-service-acl")
       {
-        try { ApplyServiceDirAcl(args[1]); return 0; }
+        try
+        {
+          // 先在目录内准备文件，再应用 ACL 并重建整棵目录（覆盖已有文件时的 ACL 路径：文件规则不能带继承标志）
+          Directory.CreateDirectory(args[1]);
+          string probe = Path.Combine(args[1], "probe.txt");
+          File.WriteAllText(probe, "acl-probe", new UTF8Encoding(false));
+          ApplyServiceDirAcl(args[1]);
+          ApplyFreshAclToTree(args[1]);
+          return 0;
+        }
         catch (Exception ex) { SafeError(ex.ToString()); return 1; }
       }
       if (args.Length >= 2 && args[0] == "--test-cli-quote")
@@ -2360,7 +2662,11 @@ namespace TianGongSetup
           }
           string repairLockErr;
           if (!TryAcquireSingleInstance(out repairLockErr)) { SafeError(repairLockErr); return 1; }
-          RecoverPendingInstall();
+          if (!RecoverPendingInstall())
+          {
+            SafeError("上次中断的安装尚未恢复完成，无法启动修复：" + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理恢复日志后重试。" : LastRecoveryError));
+            return 1;
+          }
           Application.Run(new InstallerForm(false, null, rdir, true));
           return 0;
         }
@@ -2411,7 +2717,11 @@ namespace TianGongSetup
           MessageBox.Show(guiErr, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return 1;
         }
-        RecoverPendingInstall();
+        if (!RecoverPendingInstall())
+        {
+          MessageBox.Show("上次中断的安装尚未恢复完成，无法打开安装向导：\n\n" + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理恢复日志后重试。" : LastRecoveryError), AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+          return 1;
+        }
         Application.Run(new InstallerForm(false, null));
         return 0;
       }
@@ -2421,7 +2731,11 @@ namespace TianGongSetup
         MessageBox.Show(defaultLockErr, AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return 1;
       }
-      RecoverPendingInstall();
+      if (!RecoverPendingInstall())
+      {
+        MessageBox.Show("上次中断的安装尚未恢复完成，无法打开安装向导：\n\n" + (string.IsNullOrEmpty(LastRecoveryError) ? "请处理恢复日志后重试。" : LastRecoveryError), AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        return 1;
+      }
       Application.Run(new InstallerForm(false, null));
       return 0;
     }

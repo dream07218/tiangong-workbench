@@ -173,7 +173,7 @@ namespace QmModern {
   abstract class St { public int Line; }
   class Block { public List<St> Stmts = new List<St>(); }
   class AssignSt : St { public string Name; public Expr Value; }
-  class MemberAssignSt : St { public Expr Target; public string Name; public Expr Value; }
+  class MemberAssignSt : St { public Expr Target; public string Name; public List<Expr> Args = new List<Expr>(); public Expr Value; }
   class DimSt : St { public List<string> Names = new List<string>(); }
   class CommandSt : St { public string Name; public List<Expr> Args; }
   class CallSt : St { public Expr Call; }
@@ -393,15 +393,16 @@ namespace QmModern {
           if (IsOp(Cur, ".")) { target = new MemberE { Target = target, Name = mem, Line = curLine }; mem = null; }
           else break;
         }
+        List<Expr> margs = new List<Expr>();
+        bool hasParen = false;
+        if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); hasParen = true; }
         if (mem != null && IsOp(Cur, "=")) {
           pos++;
           Expr val = ParseExpr();
           if (pos < toks.Count) throw new QError(curLine, "赋值语句有多余内容");
-          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Value = val };
+          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Args = margs, Value = val };
         }
-        List<Expr> margs = new List<Expr>();
-        if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); }
-        else if (pos < toks.Count) {
+        if (!hasParen && pos < toks.Count) {
           while (true) {
             margs.Add(ParseExpr());
             if (IsOp(Cur, ",")) { pos++; continue; }
@@ -1010,7 +1011,7 @@ namespace QmModern {
     int callDepth;
     const int MaxCallDepth = 64;
     Random rnd = new Random();
-    readonly List<object> _comObjects = new List<object>();
+    readonly List<QGenericCom> _comObjects = new List<QGenericCom>();
 
     public int RepeatType = 0;
     public int RepeatNumber = 1;
@@ -1094,11 +1095,40 @@ namespace QmModern {
       }
     }
 
+    void ReleaseComWrapper(QGenericCom w) {
+      if (w == null) return;
+      object raw = w.Raw;
+      w.Raw = null;
+      try { if (raw != null && Marshal.IsComObject(raw)) Marshal.FinalReleaseComObject(raw); } catch { }
+    }
+
     void ReleaseComObjects() {
-      for (int i = _comObjects.Count - 1; i >= 0; i--) {
-        try { if (Marshal.IsComObject(_comObjects[i])) Marshal.FinalReleaseComObject(_comObjects[i]); } catch { }
-      }
+      for (int i = _comObjects.Count - 1; i >= 0; i--) ReleaseComWrapper(_comObjects[i]);
       _comObjects.Clear();
+    }
+
+    QGenericCom WrapComObject(object raw) {
+      for (int i = 0; i < _comObjects.Count; i++) {
+        QGenericCom w = _comObjects[i];
+        if (w.Raw != null && ReferenceEquals(w.Raw, raw)) return w; // 同一 RCW 复用包装，避免重复释放/共享对象失效
+      }
+      QGenericCom nw = new QGenericCom { Raw = raw };
+      _comObjects.Add(nw);
+      return nw;
+    }
+
+    /// <summary>每条语句执行后释放不再被任何变量/调用局部作用域引用的 COM 包装，避免循环大量创建对象时持续累积到 Run 结束。</summary>
+    void SweepComObjects() {
+      if (_comObjects.Count == 0) return;
+      HashSet<QGenericCom> live = new HashSet<QGenericCom>();
+      foreach (object v in vars.Values) { QGenericCom w = v as QGenericCom; if (w != null) live.Add(w); }
+      for (int s = 0; s < _scopes.Count; s++) {
+        foreach (object v in _scopes[s].Values.Values) { QGenericCom w = v as QGenericCom; if (w != null) live.Add(w); }
+      }
+      for (int i = _comObjects.Count - 1; i >= 0; i--) {
+        QGenericCom w = _comObjects[i];
+        if (!live.Contains(w)) { _comObjects.RemoveAt(i); ReleaseComWrapper(w); }
+      }
     }
 
     void RunOnce() {
@@ -1124,6 +1154,7 @@ namespace QmModern {
         catch (QEndScriptException) { throw; }
         catch (QTestLimitException) { throw; }
         catch (Exception ex) { throw new QError(st.Line, "运行时错误: " + ex.Message); }
+        finally { SweepComObjects(); }
       }
     }
 
@@ -1166,6 +1197,7 @@ namespace QmModern {
         catch (QEndScriptException) { throw; }
         catch (QTestLimitException) { throw; }
         catch (Exception ex) { throw new QError(st.Line, "运行时错误: " + ex.Message); }
+        finally { SweepComObjects(); }
       }
     }
 
@@ -1179,7 +1211,13 @@ namespace QmModern {
         MemberAssignSt ma = (MemberAssignSt)st;
         object obj = Eval(ma.Target);
         object val = Eval(ma.Value);
-        SetMember(obj, ma.Name, val, ma.Line);
+        if (ma.Args != null && ma.Args.Count > 0) {
+          object[] av = new object[ma.Args.Count];
+          for (int i = 0; i < av.Length; i++) av[i] = Eval(ma.Args[i]);
+          SetMember(obj, ma.Name, av, val, ma.Line);
+        } else {
+          SetMember(obj, ma.Name, val, ma.Line);
+        }
         return;
       }
       if (st is DimSt) {
@@ -1620,8 +1658,7 @@ namespace QmModern {
             Type t = Type.GetTypeFromProgID(prog);
             if (t == null) throw new QError(ce.Line, "系统未注册 COM 组件: " + prog);
             object raw = Activator.CreateInstance(t);
-            _comObjects.Add(raw);
-            return new QGenericCom { Raw = raw };
+            return FromComValue(raw);
           } catch (QError) { throw; }
           catch (Exception ex) { throw new QError(ce.Line, "CreateObject 失败: " + ex.Message); }
         }
@@ -1728,7 +1765,9 @@ namespace QmModern {
       return CallMember(t, ce.Name, av, ce.Line);
     }
 
-    object GetMember(object t, string name, int line) {
+    object GetMember(object t, string name, int line) { return GetMember(t, name, null, line); }
+
+    object GetMember(object t, string name, object[] args, int line) {
       if (t is QPluginRoot) {
         if (name.Equals("Sys", StringComparison.OrdinalIgnoreCase)) return new QPluginSys();
         if (name.Equals("File", StringComparison.OrdinalIgnoreCase)) return new QPluginFile();
@@ -1739,25 +1778,39 @@ namespace QmModern {
       if (t is QGenericCom) {
         try {
           object raw = ((QGenericCom)t).Raw;
+          if (raw == null) throw new InvalidOperationException("COM 对象已释放");
+          object[] cargs = args != null && args.Length > 0 ? ToComArgs(args) : null;
           object r = raw.GetType().InvokeMember(name,
             BindingFlags.GetProperty | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
-            null, raw, null);
+            null, raw, cargs);
           return FromComValue(r);
         } catch (Exception ex) {
           throw new QError(line, "COM 读取属性 " + name + " 失败: " + ComErrorText(ex));
         }
       }
       if (t == null) throw new QError(line, "对象为空，无法访问 ." + name);
+      if (args != null && args.Length > 0) throw new QError(line, "对象不支持带参数的属性: " + name);
       throw new QError(line, "对象不支持属性: " + name);
     }
 
-    void SetMember(object t, string name, object value, int line) {
+    void SetMember(object t, string name, object value, int line) { SetMember(t, name, null, value, line); }
+
+    void SetMember(object t, string name, object[] args, object value, int line) {
       if (t is QGenericCom) {
         try {
           object raw = ((QGenericCom)t).Raw;
+          if (raw == null) throw new InvalidOperationException("COM 对象已释放");
+          object[] cargs;
+          if (args != null && args.Length > 0) {
+            cargs = new object[args.Length + 1];
+            for (int i = 0; i < args.Length; i++) cargs[i] = ToComValue(args[i]);
+            cargs[args.Length] = ToComValue(value);
+          } else {
+            cargs = new object[] { ToComValue(value) };
+          }
           raw.GetType().InvokeMember(name,
             BindingFlags.SetProperty | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
-            null, raw, new object[] { ToComValue(value) });
+            null, raw, cargs);
           return;
         } catch (Exception ex) {
           throw new QError(line, "COM 设置属性 " + name + " 失败: " + ComErrorText(ex));
@@ -1765,6 +1818,12 @@ namespace QmModern {
       }
       if (t == null) throw new QError(line, "对象为空，无法设置 ." + name);
       throw new QError(line, "对象不支持设置属性: " + name);
+    }
+
+    static object[] ToComArgs(object[] args) {
+      object[] cargs = new object[args.Length];
+      for (int i = 0; i < args.Length; i++) cargs[i] = ToComValue(args[i]);
+      return cargs;
     }
 
     static object ToComValue(object v) {
@@ -1785,13 +1844,15 @@ namespace QmModern {
       return e.Message;
     }
 
-    static object FromComValue(object v) {
+    object FromComValue(object v) {
       if (v == null || v == DBNull.Value) return "";
+      if (v is QGenericCom) return v;
       if (v is bool) return ((bool)v) ? -1.0 : 0.0;
       if (v is int || v is long || v is short || v is byte || v is sbyte || v is ushort || v is uint || v is ulong || v is float || v is decimal) {
         try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { return v; }
       }
       if (v is char) return v.ToString();
+      if (Marshal.IsComObject(v)) return WrapComObject(v); // COM 子对象包装为 QGenericCom，支持 obj.A.B / GetFolder(...).Name 链式访问
       return v;
     }
 
@@ -1812,9 +1873,26 @@ namespace QmModern {
       catch (Exception ex) { throw new QError(line, "文件路径无效: " + ex.Message); }
     }
 
-    /// <summary>读取文本：识别 BOM；无 BOM 时先按严格 UTF-8 解码，失败再按 GBK(936)。</summary>
-    static string ReadTextFileAuto(string full) {
-      byte[] b = File.ReadAllBytes(full);
+    const int MaxReadTextBytes = 16 * 1024 * 1024;
+
+    /// <summary>读取文本：识别 BOM；无 BOM 时先按严格 UTF-8 解码，失败再按 GBK(936)。限制 16MB，分块读取并检查停止请求。</summary>
+    string ReadTextFileAuto(string full, int line) {
+      CheckStop();
+      byte[] b;
+      using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+        if (fs.Length > MaxReadTextBytes) throw new QError(line, "文件过大（上限 16 MB）: " + full);
+        using (MemoryStream ms = new MemoryStream(fs.Length > 0 && fs.Length < int.MaxValue ? (int)fs.Length : 0)) {
+          byte[] buffer = new byte[81920];
+          int total = 0, n;
+          while ((n = fs.Read(buffer, 0, buffer.Length)) > 0) {
+            total += n;
+            if (total > MaxReadTextBytes) throw new QError(line, "文件过大（上限 16 MB）: " + full);
+            ms.Write(buffer, 0, n);
+            CheckStop();
+          }
+          b = ms.ToArray();
+        }
+      }
       if (b.Length >= 4 && b[0] == 0xFF && b[1] == 0xFE && b[2] == 0x00 && b[3] == 0x00)
         return new UTF32Encoding(false, true).GetString(b, 4, b.Length - 4);
       if (b.Length >= 4 && b[0] == 0x00 && b[1] == 0x00 && b[2] == 0xFE && b[3] == 0xFF)
@@ -1833,7 +1911,7 @@ namespace QmModern {
       string full = PluginFilePath(raw, line);
       try {
         if (!File.Exists(full)) throw new QError(line, "文件不存在: " + full);
-        return ReadTextFileAuto(full);
+        return ReadTextFileAuto(full, line);
       } catch (QError) { throw; }
       catch (Exception ex) { throw new QError(line, "读取文件失败: " + ex.Message); }
     }
@@ -1999,16 +2077,24 @@ namespace QmModern {
         throw new QError(line, "旧版网页插件 Plugin.Web（WQM 浏览器）未移植，无法运行该网页宏脚本");
       }
       if (t is QGenericCom) {
+        object raw = ((QGenericCom)t).Raw;
+        if (raw == null) throw new QError(line, "COM 对象已释放");
+        object[] cargs = ToComArgs(args);
+        Exception methodErr = null;
         try {
-          object raw = ((QGenericCom)t).Raw;
-          object[] cargs = new object[args.Length];
-          for (int i = 0; i < args.Length; i++) cargs[i] = ToComValue(args[i]);
           object r = raw.GetType().InvokeMember(method,
             BindingFlags.InvokeMethod | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
             null, raw, cargs);
           return FromComValue(r);
-        } catch (Exception ex) {
-          throw new QError(line, "COM 调用 " + method + " 失败: " + ComErrorText(ex));
+        } catch (Exception ex) { methodErr = ex; }
+        // 方法调用失败时回退为带参数属性读取（IDispatch 索引属性，如 dict.Item("a") / 集合索引属性）
+        try {
+          object r = raw.GetType().InvokeMember(method,
+            BindingFlags.GetProperty | BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase,
+            null, raw, cargs);
+          return FromComValue(r);
+        } catch (Exception propErr) {
+          throw new QError(line, "COM 调用 " + method + " 失败: " + ComErrorText(methodErr) + "（按带参数属性读取也失败: " + ComErrorText(propErr) + "）");
         }
       }
       throw new QError(line, "对象不支持方法: " + method);
