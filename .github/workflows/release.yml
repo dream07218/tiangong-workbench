@@ -371,6 +371,8 @@ jobs:
               }
             }
           } finally { $PSNativeCommandUseErrorActionPreference = $prevNative }
+          # gh api 探测不存在的 Release/tag 会返回 404；显式归零，避免 pwsh 把探测用的非零 $LASTEXITCODE 当作步骤失败。
+          exit 0
 
       - name: Publish GitHub Release (immutable, never overwrites)
         if: steps.gate.outputs.mode == 'create' || steps.gate.outputs.mode == 'recover_tag'
