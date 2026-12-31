@@ -136,9 +136,10 @@ namespace QmModern {
   public static class PlatformServices {
     public static bool IsAdministrator() {
       try {
-        WindowsIdentity id = WindowsIdentity.GetCurrent();
-        WindowsPrincipal p = new WindowsPrincipal(id);
-        return p.IsInRole(WindowsBuiltInRole.Administrator);
+        using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
+          WindowsPrincipal p = new WindowsPrincipal(id);
+          return p.IsInRole(WindowsBuiltInRole.Administrator);
+        }
       } catch { return false; }
     }
 
@@ -148,15 +149,14 @@ namespace QmModern {
         psi.UseShellExecute = true;
         psi.WorkingDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         psi.Verb = "runas";
-        Process.Start(psi);
-        return true;
+        using (Process p = Process.Start(psi)) { return true; }
       } catch { return false; }
     }
 
     public static void OpenUrl(string url) {
       try {
         if (string.IsNullOrEmpty(url)) return;
-        Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        using (Process p = Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })) { }
       } catch { }
     }
   }

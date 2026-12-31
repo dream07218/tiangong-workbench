@@ -64,6 +64,7 @@ namespace QmModern {
   public class Win32ScriptHost : IScriptHost {
     Func<bool> stop;
     int savedX = -1, savedY = -1;
+    readonly HashSet<int> _heldKeys = new HashSet<int>();
     public string ScriptDirectory = "";
 
     public Win32ScriptHost(Func<bool> stopRequested) { stop = stopRequested; }
@@ -96,8 +97,20 @@ namespace QmModern {
       return a;
     }
 
-    public void KeyDown(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, false) }; Win.SendInput(1, a, Native.InputSize); }
-    public void KeyUp(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, true) }; Win.SendInput(1, a, Native.InputSize); }
+    public void KeyDown(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, false) }; Win.SendInput(1, a, Native.InputSize); _heldKeys.Add(vk); }
+    public void KeyUp(int vk) { INPUT[] a = new INPUT[] { MakeKey(vk, true) }; Win.SendInput(1, a, Native.InputSize); _heldKeys.Remove(vk); }
+
+    /// <summary>脚本结束/停止时释放由 KeyDown 按下但尚未 KeyUp 的键，防止按键卡住。</summary>
+    public void ReleaseHeldKeys() {
+      if (_heldKeys.Count == 0) return;
+      int[] keys = new int[_heldKeys.Count];
+      _heldKeys.CopyTo(keys);
+      Array.Sort(keys);
+      _heldKeys.Clear();
+      foreach (int vk in keys) {
+        try { INPUT[] a = new INPUT[] { MakeKey(vk, true) }; Win.SendInput(1, a, Native.InputSize); } catch { }
+      }
+    }
 
     public void SayString(string text) {
       if (string.IsNullOrEmpty(text)) return;
@@ -167,13 +180,14 @@ namespace QmModern {
       psi.UseShellExecute = true;
       psi.WindowStyle = MapWindowStyle(windowStyle);
       try {
-        Process p = Process.Start(psi);
-        if (p == null) return 0;
-        if (!wait) return 0;
-        while (!p.WaitForExit(100)) {
-          if (StopRequested()) throw new QStopException();
+        using (Process p = Process.Start(psi)) {
+          if (p == null) return 0;
+          if (!wait) return 0;
+          while (!p.WaitForExit(100)) {
+            if (StopRequested()) throw new QStopException();
+          }
+          return p.ExitCode;
         }
-        return p.ExitCode;
       } catch (QStopException) { throw; }
       catch (Exception ex) {
         Program.Log("Q RunCommand fail: " + ex.Message);
@@ -359,6 +373,7 @@ namespace QmModern {
     public bool TimedOut = false;
     TextBox _box;
     DialogResultCode _primaryChoice;
+    Button _defaultBtn;
     DispatcherTimer _timer;
 
     /// <summary>对话框主按钮（回车/点击主按钮）的返回值：是/否确认类为 Yes，其余为 Ok。</summary>
@@ -374,7 +389,7 @@ namespace QmModern {
 
       Border card = new Border();
       card.CornerRadius = new CornerRadius(16);
-      card.Background = new SolidColorBrush(Color.FromRgb(0x0C, 0x14, 0x22));
+      card.Background = Theme.Bg1;
       card.BorderBrush = Theme.Accent;
       card.BorderThickness = new Thickness(1);
       card.Padding = new Thickness(24, 22, 24, 20);
@@ -382,7 +397,7 @@ namespace QmModern {
       StackPanel sp = new StackPanel();
       StackPanel head = new StackPanel(); head.Orientation = Orientation.Horizontal;
       Border tile = Ui.Tile("circle-check", Theme.Accent.Color, 36, 17);
-      TextBlock t = Ui.Serif(title, 18, new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6)), true);
+      TextBlock t = Ui.Serif(title, 18, Theme.Text1, true);
       t.Margin = new Thickness(12, 0, 0, 0); t.VerticalAlignment = VerticalAlignment.Center; t.TextTrimming = TextTrimming.None;
       head.Children.Add(tile); head.Children.Add(t);
       sp.Children.Add(head);
@@ -390,7 +405,7 @@ namespace QmModern {
       ScrollViewer msgScroll = new ScrollViewer();
       msgScroll.MaxHeight = 300; msgScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto; msgScroll.Margin = new Thickness(0, 14, 0, 0);
       TextBlock m = new TextBlock();
-      m.Text = message ?? ""; m.FontSize = 13.5; m.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4));
+      m.Text = message ?? ""; m.FontSize = 13.5; m.Foreground = Theme.Text2;
       m.TextWrapping = TextWrapping.Wrap; m.LineHeight = 22;
       msgScroll.Content = m;
       if (!string.IsNullOrEmpty(message)) sp.Children.Add(msgScroll);
@@ -404,6 +419,8 @@ namespace QmModern {
         _box.BorderBrush = Theme.Border2; _box.BorderThickness = new Thickness(1);
         _box.Padding = new Thickness(10, 8, 10, 8);
         _box.Margin = new Thickness(0, 14, 0, 0);
+        _box.GotKeyboardFocus += delegate { _box.BorderBrush = Theme.Accent; };
+        _box.LostKeyboardFocus += delegate { _box.BorderBrush = Theme.Border2; };
         sp.Children.Add(_box);
         _box.Loaded += delegate { _box.Focus(); _box.SelectAll(); };
       }
@@ -418,7 +435,8 @@ namespace QmModern {
           DialogButtonSpec captured = spec;
           Button b = MakeBtn(spec.Text, spec.Primary, delegate { ClickButton(captured.Code); });
           if (i < buttons.Length - 1) b.Margin = new Thickness(0, 0, 10, 0);
-          if (spec.Primary) _primaryChoice = spec.Code;
+          if (spec.Primary) { _primaryChoice = spec.Code; _defaultBtn = b; }
+          else if (_defaultBtn == null) _defaultBtn = b;
           btns.Children.Add(b);
         }
       }
@@ -445,11 +463,14 @@ namespace QmModern {
           if (_box != null) InputText = _box.Text;
           Close(); e.Handled = true;
         } else if (e.Key == Key.Enter) {
+          // 焦点在按钮上时交给按钮自身处理 Enter（可能激活的不是主按钮），不要全局强制确认
+          if (Keyboard.FocusedElement is Button) return;
           Confirm(); e.Handled = true;
         }
       };
       Loaded += delegate {
         if (withInput && _box != null) { _box.Focus(); _box.SelectAll(); }
+        else if (_defaultBtn != null) { _defaultBtn.Focus(); }
       };
       if (timeoutSeconds > 0) {
         _timer = new DispatcherTimer();

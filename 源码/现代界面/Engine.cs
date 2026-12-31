@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace QmModern {
   #region Win32
@@ -101,6 +102,38 @@ namespace QmModern {
     public static string OverridePath = null;
     public static bool SuppressLoad = false;
     public static bool SuppressSave = false;
+    public static bool LastSaveOk = true;
+    public static string LastSaveError = "";
+    public static Action<string> SaveFailed;
+
+    static DispatcherTimer _saveDebounce;
+    static bool _savePending;
+
+    /// <summary>防抖保存：品牌输入、侧栏宽度与工具滑块拖动等高频修改后 350ms 再落盘；应用关闭前调用 FlushPendingSave() 立即写入。</summary>
+    public static void SaveDebounced() {
+      if (SuppressSave) return;
+      if (Application.Current == null) { Save(); return; }
+      _savePending = true;
+      if (_saveDebounce == null) {
+        _saveDebounce = new DispatcherTimer(DispatcherPriority.Background);
+        _saveDebounce.Interval = TimeSpan.FromMilliseconds(350);
+        _saveDebounce.Tick += delegate { _saveDebounce.Stop(); FlushPendingSave(); };
+      }
+      _saveDebounce.Stop();
+      _saveDebounce.Start();
+    }
+
+    public static void FlushPendingSave() {
+      if (!_savePending) return;
+      if (_saveDebounce != null) _saveDebounce.Stop();
+      _savePending = false;
+      Save();
+    }
+
+    public static void CancelPendingSave() {
+      if (_saveDebounce != null) _saveDebounce.Stop();
+      _savePending = false;
+    }
 
     static string PathCfg {
       get {
@@ -202,8 +235,11 @@ namespace QmModern {
       } catch { LoadWarning = "配置文件读写异常，已使用默认设置。"; }
     }
 
-    public static void Save() {
-      if (SuppressSave) return;
+    public static bool Save() {
+      if (SuppressSave) { _savePending = false; return true; }
+      if (_saveDebounce != null) _saveDebounce.Stop();
+      _savePending = false;
+      bool wasOk = LastSaveOk;
       try {
         string cfg = PathCfg;
         Directory.CreateDirectory(Path.GetDirectoryName(cfg));
@@ -229,7 +265,16 @@ namespace QmModern {
         } else {
           File.Move(tmp, cfg);
         }
-      } catch { }
+        LastSaveOk = true; LastSaveError = "";
+        return true;
+      } catch (Exception ex) {
+        LastSaveOk = false; LastSaveError = ex.Message;
+        Program.Log("Config.Save fail: " + ex.Message);
+        if (wasOk) {
+          try { Action<string> h = SaveFailed; if (h != null) h(ex.Message); } catch { }
+        }
+        return false;
+      }
     }
   }
 
@@ -246,11 +291,30 @@ namespace QmModern {
     public static volatile bool LastScriptOk = true;
     public static bool LockRunning { get { return ActiveId == "lock"; } }
     public static Action<string, string, bool> ScriptDone; // name, result, ok（UI 线程）
-    // 宏录制完成后的待处理结果（由 UI 线程在 SyncEngine 里消费）
-    public static volatile string PendingRecorderPath = null;
-    public static volatile string PendingRecorderEmpty = null;
-    public static volatile int PendingRecorderSteps = 0;
+    // 宏录制完成结果队列（线程安全：停止录制/关闭窗口时即使停止流程未 Raise，UI 轮询也会消费；不丢失）
+    public class RecorderOutcome {
+      public string Path;
+      public string Message; // "1" 表示没有录制到操作；其他为保存失败说明
+      public int Steps;
+    }
+    static readonly object _recOutcomeLock = new object();
+    static readonly Queue<RecorderOutcome> _recOutcomes = new Queue<RecorderOutcome>();
     public static string RecorderDir = "";
+
+    public static void PublishRecorderOutcome(RecorderOutcome outcome) {
+      if (outcome == null) return;
+      lock (_recOutcomeLock) _recOutcomes.Enqueue(outcome);
+      Raise(); // 无条件通知 UI（StopAll 已先推进代次，不再受 Work.finally 代次判断影响）
+    }
+
+    public static RecorderOutcome[] TakeRecorderOutcomes() {
+      lock (_recOutcomeLock) {
+        if (_recOutcomes.Count == 0) return new RecorderOutcome[0];
+        RecorderOutcome[] arr = _recOutcomes.ToArray();
+        _recOutcomes.Clear();
+        return arr;
+      }
+    }
 
     static int _gen = 0;
     static int _scriptSeq = 0;                      // 最近一次启动的脚本序号：旧脚本结束后不得覆盖新脚本的状态
@@ -300,8 +364,8 @@ namespace QmModern {
       }
     }
 
-    /// <summary>用内置 Q 语言解释器运行脚本（后台线程）。</summary>
-    public static void StartScript(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName) {
+    /// <summary>用内置 Q 语言解释器运行脚本（后台线程）。initialVars 传入文档 UserVar 当前值，避免用代码里的默认值覆盖用户参数。</summary>
+    public static void StartScript(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName, IDictionary<string, object> initialVars = null) {
       StopAll();
       // 先推进脚本序号，旧脚本线程即使刚好结束也不能覆盖本次启动的状态
       int seq = Interlocked.Increment(ref _scriptSeq);
@@ -310,12 +374,14 @@ namespace QmModern {
       ActiveKind = "script"; ActiveScriptName = name; ActiveScriptStopKey = stopKeyName ?? "";
       ActiveId = "qscript"; Phase = "running"; RunDesc = "";
       LastScriptName = name; LastScriptResult = ""; LastScriptOk = true;
-      Thread t = new Thread(delegate () {        Native.timeBeginPeriod(1);
+      Thread t = new Thread(delegate () {
+        Native.timeBeginPeriod(1);
+        Win32ScriptHost host = null;
         string result = "执行完成"; bool ok = true;
         try {
-          Win32ScriptHost host = new Win32ScriptHost(delegate { return Stop(g); });
+          host = new Win32ScriptHost(delegate { return Stop(g); });
           host.ScriptDirectory = scriptDir ?? "";
-          QInterpreter it = new QInterpreter(code, host);
+          QInterpreter it = initialVars != null ? new QInterpreter(code, host, initialVars) : new QInterpreter(code, host);
           it.RepeatType = repeatType; it.RepeatNumber = repeatNumber;
           it.TraceSink = delegate (string tx) { Program.Log("Q Trace: <" + (tx == null ? 0 : tx.Length) + " chars>"); };
           it.Run();
@@ -323,7 +389,11 @@ namespace QmModern {
         catch (QEndScriptException) { result = "脚本执行结束"; }
         catch (QError qe) { result = "第 " + qe.Line + " 行：" + qe.Message; ok = false; }
         catch (Exception ex) { result = "内部错误：" + ex.Message; ok = false; }
-        finally { Native.timeEndPeriod(1); }
+        finally {
+          // 脚本异常/手动停止时释放 KeyDown 后尚未 KeyUp 的按键，避免系统按键卡住
+          if (host != null) { try { host.ReleaseHeldKeys(); } catch { } }
+          Native.timeEndPeriod(1);
+        }
         if (Volatile.Read(ref _gen) == g) {
           ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
           ActiveId = null; Phase = ""; RunDesc = "";
@@ -407,6 +477,16 @@ namespace QmModern {
       ActiveKind = "tool"; ActiveScriptName = ""; ActiveScriptStopKey = "";
       ActiveId = null; Phase = ""; RunDesc = "";
       if (had) Raise();
+    }
+
+    /// <summary>关闭窗口时使用：停止录制宏并有界等待录制线程完成落盘（最多 timeoutMs），避免丢失最后一段录制。</summary>
+    public static void StopAndWaitForRecorder(int timeoutMs) {
+      if (ActiveId != "recorder") return;
+      Thread t = _thread;
+      StopAll();
+      if (t != null && t != Thread.CurrentThread) {
+        try { t.Join(Math.Max(1, timeoutMs)); } catch { }
+      }
     }
 
     static void Work(string id, int g) {
@@ -593,8 +673,6 @@ namespace QmModern {
     }
 
     static void RecorderLoop(int g) {
-      PendingRecorderEmpty = null;
-      PendingRecorderPath = null;
       MacroSession sess = new MacroSession();
       bool[] prev = new bool[256];
       for (int vk = 7; vk < 255; vk++) prev[vk] = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -623,18 +701,23 @@ namespace QmModern {
           Thread.Sleep(4);
         }
       } finally {
+        RecorderOutcome outcome = new RecorderOutcome();
         try {
+          sess.ReleaseHeldModifiers(); // 停止时仍按住的 Ctrl/Shift/Alt 等补 KeyUp，防止回放卡修饰键
           if (sess.ActionCount == 0) {
-            PendingRecorderEmpty = "1";
+            outcome.Message = "1";
           } else {
-            string dir = !string.IsNullOrEmpty(RecorderDir) ? RecorderDir : Path.Combine(Application.Current != null && Application.Current.MainWindow != null ? Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName) : ".", "脚本库");
-            PendingRecorderSteps = sess.ActionCount;
-            PendingRecorderPath = MacroSession.SaveScript(dir, sess);
+            // 后台线程不触碰 WPF Application.Current/MainWindow；回退目录固定为程序所在目录下的「脚本库」
+            string dir = !string.IsNullOrEmpty(RecorderDir) ? RecorderDir : Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "脚本库");
+            outcome.Steps = sess.ActionCount;
+            outcome.Path = MacroSession.SaveScript(dir, sess);
           }
         } catch (Exception ex) {
           Program.Log("Recorder save err: " + ex.Message);
-          PendingRecorderEmpty = "保存失败：" + ex.Message;
+          outcome.Message = "保存失败：" + ex.Message;
+          outcome.Path = null;
         }
+        PublishRecorderOutcome(outcome);
       }
     }
 

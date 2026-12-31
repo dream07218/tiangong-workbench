@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading;
+using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace QmModern {
@@ -598,6 +599,125 @@ namespace QmModern {
         Check("注册表：HKLM 只读读取、HKCU 建键写入读回并清理", product.Length > 0 && writeRead && afterClean && unknownRoot,
           "product=" + product + " readBack=" + readBack + " afterClean=" + afterClean);
       } catch (Exception ex) { Check("注册表：HKLM 只读读取、HKCU 建键写入读回并清理", false, ex.ToString()); }
+
+      // 16. 第七轮专家复审回归：UserVar 传参 / RunApp 等待 / While 不误吞 Exit / FIX INT / Sub 作用域 / 风险词法 / 对比度 / Config.Save
+      try {
+        // 16.1 UserVar 当前值经 initialVars 传入解释器（编辑页运行路径），默认值路径仍可用
+        QScriptDoc uvd = new QScriptDoc();
+        uvd.CodeLines.Add("UserVar count=5 次数");
+        uvd.CodeLines.Add("TracePrint count");
+        uvd.ReparseVars();
+        uvd.Vars[0].NumText = "42";
+        MockScriptHost uv1 = new MockScriptHost();
+        string uvst1 = "";
+        try {
+          QInterpreter it = new QInterpreter(string.Join("\n", uvd.CodeLines.ToArray()), uv1, QInterpreter.VarsFromDoc(uvd));
+          it.MaxSteps = 50; it.MaxRounds = 1; it.Run(); uvst1 = "OK";
+        } catch (Exception ex) { uvst1 = "EX:" + ex.Message; }
+        MockScriptHost uv2 = new MockScriptHost();
+        string uvst2 = RunCode("UserVar count=5 次数\nTracePrint count", uv2, 50, 1);
+        Check("解释器：initialVars 覆盖 UserVar 默认值（编辑页运行传参）",
+          uvst1 == "OK" && HasAct(uv1, "Trace:42") && uvst2 == "OK" && HasAct(uv2, "Trace:5"),
+          uvst1 + " :: " + JoinActs(uv1, 2) + " / " + uvst2 + " :: " + JoinActs(uv2, 2));
+
+        // 16.2 RunApp 函数形式：等待退出并返回退出码、窗口样式传递
+        MockScriptHost ra = new MockScriptHost();
+        ra.RunExitCode = 9;
+        string rast = RunCode("r = RunApp(\"notepad.exe\", True, 2)\nTracePrint r", ra, 50, 1);
+        bool raOk = rast == "OK" && HasAct(ra, "Run:notepad.exe") && ra.LastRunWait && ra.LastRunStyle == 2 && HasAct(ra, "Trace:9");
+        Check("解释器：RunApp 等待并返回退出码（wait/style）", raOk,
+          rast + " wait=" + ra.LastRunWait + " style=" + ra.LastRunStyle + " :: " + JoinActs(ra, 3));
+
+        // 16.3 While 只响应 Exit While，不吞掉外层 For 的 Exit For；Exit While 正常跳出
+        MockScriptHost wh = new MockScriptHost();
+        string whst = RunCode("c = 0\nFor i = 1 To 5\n  c = c + 1\n  While True\n    Exit For\n  Wend\nNext\nTracePrint c", wh, 200, 1);
+        MockScriptHost ww = new MockScriptHost();
+        string wwst = RunCode("c = 0\nWhile c < 9\n  c = c + 1\n  If c = 3 Then\n    Exit While\n  End If\nWend\nTracePrint c", ww, 200, 1);
+        bool whileOk = whst == "OK" && HasAct(wh, "Trace:1") && wwst == "OK" && HasAct(ww, "Trace:3");
+        Check("解释器：While 不误吞外层 Exit For，Exit While 正常跳出", whileOk,
+          whst + " :: " + JoinActs(wh, 2) + " / " + wwst + " :: " + JoinActs(ww, 2));
+
+        // 16.4 INT 向下取整 / FIX 向零截断（负数语义）
+        MockScriptHost fx = new MockScriptHost();
+        string fxst = RunCode("TracePrint FIX(-1.2)\nTracePrint INT(-1.2)\nTracePrint FIX(1.8)\nTracePrint INT(1.8)", fx, 50, 1);
+        bool fxOk = fxst == "OK" && JoinActs(fx, 4) == "Trace:-1 ; Trace:-2 ; Trace:1 ; Trace:1";
+        Check("解释器：FIX 向零截断、INT 向下取整（负数差异）", fxOk, fxst + " :: " + JoinActs(fx, 4));
+
+        // 16.5 Sub/Function 作用域：实参与 Dim 局部不污染全局、未声明变量读写全局、递归逐层恢复、Exit Sub 正常收尾
+        MockScriptHost sc = new MockScriptHost();
+        string scopeCode =
+          "g = 1\nx = 10\nz = 3\nCall S(5)\nAddG\nTracePrint g\nTracePrint x\nTracePrint z\n" +
+          "Call Early\nTracePrint g\n" +
+          "acc = 1\nCall Mul(4)\nTracePrint acc\n" +
+          "TracePrint Fact(5)\n" +
+          "Sub S(a)\n  Dim x, y, z\n  g = g + a\n  x = 99\n  y = 7\n  z = 8\n  TracePrint x\nEnd Sub\n" +
+          "Sub AddG()\n  g = g + 10\nEnd Sub\n" +
+          "Sub Early()\n  g = g + 100\n  Exit Sub\n  g = 999\nEnd Sub\n" +
+          "Sub Mul(n)\n  If n > 1 Then\n    acc = acc * n\n    Call Mul(n - 1)\n    If n = 4 Then\n      acc = acc * 1\n    End If\n    TracePrint n\n  End If\nEnd Sub\n" +
+          "Function Fact(k)\n  If k <= 1 Then\n    Fact = 1\n  Else\n    Fact = k * Fact(k - 1)\n  End If\nEnd Function";
+        string scst = RunCode(scopeCode, sc, 500, 1);
+        // 预期：Sub 内 x=99；S 后全局 g=16；全局 x=10；全局 z=3；AddG+Early 后 g=116；递归逐层 Trace 2,3,4；acc=24；Fact(5)=120
+        string expSc = "Trace:99 ; Trace:16 ; Trace:10 ; Trace:3 ; Trace:116 ; Trace:2 ; Trace:3 ; Trace:4 ; Trace:24 ; Trace:120";
+        bool scOk = scst == "OK" && JoinActs(sc, 12) == expSc;
+        Check("解释器：Sub/Function 局部作用域、全局变量、递归与 Exit Sub", scOk, scst + " :: " + JoinActs(sc, 12));
+
+        // 16.6 风险扫描词法：注释/字符串不误报，标签 REM 后同行的冒号语句仍检出风险
+        bool c1 = MainWindow.DescribeScriptRisks("// RunApp \"notepad.exe\"") == null;
+        bool c2 = MainWindow.DescribeScriptRisks("Rem L : RunApp \"notepad.exe\"") != null;
+        bool c3 = MainWindow.DescribeScriptRisks("x = \"RunApp CreateObject WScript.Shell\"\n' RunApp x") == null;
+        bool c4 = MainWindow.DescribeScriptRisks("Rem CreateObject(\"WScript.Shell\")") == null;
+        bool c5 = MainWindow.DescribeScriptRisks("Rem L : x = CreateObject(\"WScript.Shell\")") != null;
+        Check("风险提示词法：注释/字符串/标签行不误报，同行冒号语句仍检出", c1 && c2 && c3 && c4 && c5,
+          "c1=" + c1 + " c2=" + c2 + " c3=" + c3 + " c4=" + c4 + " c5=" + c5);
+
+        // 16.7 WCAG 对比度：默认浅/深色关键文字 ≥ 4.5，强调文字自动校正 ≥ 4.6，按钮文字自动选黑白
+        Color lightBg = Color.FromRgb(0xFB, 0xFA, 0xF5), darkBg = Color.FromRgb(0x10, 0x19, 0x27);
+        double rLightAccent = Theme.ContrastRatio(Color.FromRgb(0x82, 0x53, 0x1A), lightBg);
+        double rLightText2 = Theme.ContrastRatio(Color.FromRgb(0x48, 0x54, 0x65), lightBg);
+        double rLightText3 = Theme.ContrastRatio(Color.FromRgb(0x55, 0x61, 0x72), lightBg);
+        double rLightSucc = Theme.ContrastRatio(Color.FromRgb(0x0F, 0x6E, 0x4E), lightBg);
+        double rLightDanger = Theme.ContrastRatio(Color.FromRgb(0xAC, 0x2E, 0x3C), lightBg);
+        double rLightWarn = Theme.ContrastRatio(Color.FromRgb(0x7E, 0x4F, 0x10), lightBg);
+        double rDarkAccent = Theme.ContrastRatio(Color.FromRgb(0xE7, 0xB7, 0x5C), darkBg);
+        double rDarkText3 = Theme.ContrastRatio(Color.FromRgb(0x8C, 0x9B, 0xB3), darkBg);
+        double rEmphLight = Theme.ContrastRatio(Theme.AccessibleForeground(Color.FromRgb(0xE7, 0xB7, 0x5C), lightBg, false), lightBg);
+        double rEmphDark = Theme.ContrastRatio(Theme.AccessibleForeground(Color.FromRgb(0x1F, 0x4F, 0x9A), darkBg, true), darkBg);
+        Color chooseY = Theme.ChooseAccentText(Colors.Yellow), chooseN = Theme.ChooseAccentText(Color.FromRgb(0x10, 0x19, 0x27));
+        bool chooseOk = Theme.ContrastRatio(chooseY, Colors.Yellow) >= 4.5 && Theme.ContrastRatio(chooseN, Color.FromRgb(0x10, 0x19, 0x27)) >= 4.5;
+        bool contrastOk = rLightAccent >= 4.5 && rLightText2 >= 4.5 && rLightText3 >= 4.5 && rLightSucc >= 4.5 && rLightDanger >= 4.5 && rLightWarn >= 4.5
+          && rDarkAccent >= 4.5 && rDarkText3 >= 4.5 && rEmphLight >= 4.6 && rEmphDark >= 4.6 && chooseOk;
+        Check("主题：默认浅/深色文字对比度与 Emphasis 自动校正（WCAG AA）", contrastOk,
+          string.Format(System.Globalization.CultureInfo.InvariantCulture,
+            "light accent={0:F2} t2={1:F2} t3={2:F2} succ={3:F2} danger={4:F2} warn={5:F2} / dark accent={6:F2} t3={7:F2} / emph L={8:F2} D={9:F2} choose={10}",
+            rLightAccent, rLightText2, rLightText3, rLightSucc, rLightDanger, rLightWarn, rDarkAccent, rDarkText3, rEmphLight, rEmphDark, chooseOk));
+      } catch (Exception ex) { Check("第七轮复审解释器/风险/对比度回归", false, ex.ToString()); }
+
+      // 17. Config.Save 失败：返回 false、记录 LastSaveError、只通知一次；恢复可写后成功清零
+      try {
+        string origOverride = Config.OverridePath; bool origSuppress = Config.SuppressSave;
+        bool origSaveOk = Config.LastSaveOk; string origSaveErr = Config.LastSaveError; Action<string> origHandler = Config.SaveFailed;
+        string cfgDir = Path.Combine(Path.GetTempPath(), "tg_cfg_selftest_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(cfgDir);
+        try {
+          string good = Path.Combine(cfgDir, "config.ini");
+          Config.OverridePath = good; Config.SuppressSave = false; Config.LastSaveOk = true; Config.LastSaveError = "";
+          int notices = 0; string noticeMsg = "";
+          Config.SaveFailed = delegate(string m) { notices++; noticeMsg = m ?? ""; };
+          bool firstOk = Config.Save();
+          Config.OverridePath = cfgDir; // 目标是已存在目录，写临时文件后替换失败
+          bool secondOk = Config.Save();
+          bool thirdOk = Config.Save();
+          bool failedOnce = !secondOk && !thirdOk && notices == 1 && noticeMsg.Length > 0 && !Config.LastSaveOk && Config.LastSaveError.Length > 0;
+          Config.OverridePath = good;
+          bool recovered = Config.Save() && Config.LastSaveOk && Config.LastSaveError.Length == 0;
+          Check("Config.Save：失败返回 false/记录错误并只通知一次，恢复后清零", firstOk && failedOnce && recovered,
+            "first=" + firstOk + " failedOnce=" + failedOnce + " notices=" + notices + " recovered=" + recovered + " err=" + noticeMsg);
+        } finally {
+          Config.OverridePath = origOverride; Config.SuppressSave = origSuppress;
+          Config.LastSaveOk = origSaveOk; Config.LastSaveError = origSaveErr; Config.SaveFailed = origHandler;
+          try { Directory.Delete(cfgDir, true); } catch { }
+        }
+      } catch (Exception ex) { Check("Config.Save 失败通知与恢复测试", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);

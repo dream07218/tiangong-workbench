@@ -18,18 +18,18 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.2 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.3 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.2 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.3 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.1.2.0")]
-[assembly: AssemblyFileVersion("4.1.2.0")]
-[assembly: AssemblyInformationalVersion("4.1.2")]
+[assembly: AssemblyVersion("4.1.3.0")]
+[assembly: AssemblyFileVersion("4.1.3.0")]
+[assembly: AssemblyInformationalVersion("4.1.3")]
 
 namespace TianGongSetup
 {
@@ -74,7 +74,7 @@ namespace TianGongSetup
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.1.2";
+    public const string AppVersion = "4.1.3";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";
@@ -176,20 +176,28 @@ namespace TianGongSetup
       return ExpectedServiceDir(AllUsersMode);
     }
 
-    // 全用户模式下把服务目录 ACL 收紧为仅 Administrators / SYSTEM 可写，防止低权限用户篡改
-    // 恢复日志、卸载助手或 setup 副本后借下一次管理员操作提权。
+    // 全用户模式下把服务目录 ACL 收紧为：仅 Administrators / SYSTEM 可写，普通 Users 仅可读取和执行
+    // （程序目录对 Users 只读是必要的；服务目录若完全拒绝 Users 读取，普通用户启动时检查日志/副本会出现拒绝访问），
+    // 同时仍防止低权限用户篡改恢复日志、卸载助手或 setup 副本后借下一次管理员操作提权。
     static void HardenAllUsersServiceDir()
     {
       if (!AllUsersMode || !IsAdministrator()) return;
-      string dir = ServiceDir();
+      ApplyServiceDirAcl(ServiceDir());
+    }
+
+    // 抽出供 DEV_TOOLS 非管理员直接断言 ACL 规则（生产路径只经 HardenAllUsersServiceDir 调用）
+    static void ApplyServiceDirAcl(string dir)
+    {
       Directory.CreateDirectory(dir);
       DirectorySecurity sec = Directory.GetAccessControl(dir);
       sec.SetAccessRuleProtection(true, false);
       SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
       SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+      SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
       InheritanceFlags inh = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
       sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
       sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, inh, PropagationFlags.None, AccessControlType.Allow));
+      sec.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute, inh, PropagationFlags.None, AccessControlType.Allow));
       Directory.SetAccessControl(dir, sec);
     }
 
@@ -198,16 +206,49 @@ namespace TianGongSetup
       try { Console.Error.WriteLine(message); } catch { }
     }
 
+    // Windows 命令行/CRT 解析规则转义：含空白或引号时加引号，引号前反斜杠翻倍，结尾反斜杠翻倍
+    // （旧实现只把结尾反斜杠去掉，遇到 "C:\a b\" 这类以反斜杠结尾的目录会直接改写路径）。
+    static string EscapeArg(string value, bool alwaysQuote)
+    {
+      if (value == null) value = "";
+      bool needQuote = alwaysQuote || value.Length == 0;
+      if (!needQuote)
+      {
+        foreach (char c in value)
+          if (c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\v') { needQuote = true; break; }
+      }
+      if (!needQuote) return value;
+      StringBuilder sb = new StringBuilder();
+      sb.Append('"');
+      int backslashes = 0;
+      foreach (char c in value)
+      {
+        if (c == '\\') { backslashes++; continue; }
+        if (c == '"')
+        {
+          sb.Append('\\', backslashes * 2 + 1);
+          sb.Append('"');
+        }
+        else
+        {
+          if (backslashes > 0) sb.Append('\\', backslashes);
+          sb.Append(c);
+        }
+        backslashes = 0;
+      }
+      if (backslashes > 0) sb.Append('\\', backslashes * 2);
+      sb.Append('"');
+      return sb.ToString();
+    }
+
     static string QuoteArg(string value)
     {
-      return "\"" + value.TrimEnd('\\') + "\"";
+      return EscapeArg(value, true);
     }
 
     static string QuoteArgCli(string value)
     {
-      if (string.IsNullOrEmpty(value)) return "\"\"";
-      if (value.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0) return value;
-      return "\"" + value.Replace("\"", "\\\"") + "\"";
+      return EscapeArg(value, false);
     }
 
     static string JoinArgsCli(string[] args)
@@ -1599,16 +1640,33 @@ namespace TianGongSetup
     {
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
-      bool allUsers = false;
+      // 预扫描 --all-users / --hc（顺序无关），让 DEV_TOOLS 测试入口与调色板在完整参数解析前保持一致行为
+      bool preAllUsers = false, preHc = false;
       for (int i = 0; i < args.Length; i++)
-        if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase)) allUsers = true;
-      AllUsersMode = allUsers;
-      bool forceHc = false;
-      for (int i = 0; i < args.Length; i++) if (args[i] == "--hc") forceHc = true;
-      InstallerForm.ApplySystemPalette(forceHc || SystemInformation.HighContrast);
+      {
+        if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase)) preAllUsers = true;
+        else if (string.Equals(args[i], "--hc", StringComparison.OrdinalIgnoreCase)) preHc = true;
+      }
+      AllUsersMode = preAllUsers;
+      InstallerForm.ApplySystemPalette(preHc || SystemInformation.HighContrast);
       RecoverPendingInstall();
 
 #if DEV_TOOLS
+      if (args.Length >= 2 && args[0] == "--test-service-acl")
+      {
+        try { ApplyServiceDirAcl(args[1]); return 0; }
+        catch (Exception ex) { SafeError(ex.ToString()); return 1; }
+      }
+      if (args.Length >= 2 && args[0] == "--test-cli-quote")
+      {
+        try
+        {
+          string[] cases = new string[] { "C:\\a b\\", "plain", "x\"y", "" };
+          File.WriteAllText(args[1], JoinArgsCli(cases), new UTF8Encoding(false));
+          return 0;
+        }
+        catch (Exception ex) { SafeError(ex.ToString()); return 1; }
+      }
       if (args.Length >= 2 && args[0] == "--test-extract")
       {
         try { CopyPayloadToStagingForTest(args[1]); return 0; }
@@ -1679,12 +1737,56 @@ namespace TianGongSetup
       }
 #endif
 
-      if (args.Length >= 1 && args[0] == "--repair-ui")
+      // 顺序无关解析全部命令行参数（值参数必须紧跟其选项；未知参数返回 2，不弹任何安装界面）
+      bool allUsers = false, forceHc = false, help = false, noDesktop = false, repair = false;
+      string repairDir = null, silentDir = null, parseError = null;
+      for (int i = 0; i < args.Length; i++)
+      {
+        string a = args[i] ?? "";
+        string lo = a.ToLowerInvariant();
+        if (lo == "--all-users") allUsers = true;
+        else if (lo == "--hc") forceHc = true;
+        else if (lo == "--help" || lo == "-h" || lo == "/?") help = true;
+        else if (lo == "--no-desktop") noDesktop = true;
+        else if (lo == "--repair") repair = true;
+        else if (lo == "--repair-ui")
+        {
+          if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || (args[i + 1].StartsWith("--") && args[i + 1].Length > 2))
+          { parseError = "--repair-ui 需要一个安装目录参数：Setup.exe --repair-ui <目录>"; break; }
+          repairDir = args[++i];
+        }
+        else if (lo == "--silent-install")
+        {
+          if (i + 1 >= args.Length || string.IsNullOrEmpty(args[i + 1]) || (args[i + 1].StartsWith("--") && args[i + 1].Length > 2))
+          { parseError = "--silent-install 需要一个安装目录参数：Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]"; break; }
+          silentDir = args[++i];
+        }
+        else
+        {
+          parseError = "未知参数：" + a;
+          break;
+        }
+      }
+      if (parseError == null && repairDir != null && silentDir != null)
+        parseError = "--repair-ui 与 --silent-install 不能同时使用。";
+      if (parseError == null && (noDesktop || repair) && silentDir == null)
+        parseError = "--no-desktop 与 --repair 只能与 --silent-install 一起使用。";
+      if (parseError != null)
+      {
+        SafeError("参数错误：" + parseError + Environment.NewLine + HelpText());
+        return 2;
+      }
+      AllUsersMode = allUsers;
+      if (help)
+      {
+        MessageBox.Show(HelpText(), AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return 0;
+      }
+      if (repairDir != null)
       {
         try
         {
-          if (args.Length < 2) throw new ArgumentException("用法：Setup.exe --repair-ui <目录>");
-          string rdir = NormalizeDir(args[1]);
+          string rdir = NormalizeDir(repairDir);
           if (!File.Exists(Path.Combine(rdir, ManifestName)))
             throw new InvalidOperationException("该目录不是已安装的天工工作台，无法启动修复。");
           if (AllUsersMode && !IsAdministrator())
@@ -1692,12 +1794,15 @@ namespace TianGongSetup
             // 系统“修改”入口为普通权限，这里通过 UAC 重新打开自身完成全用户修复
             try
             {
-              ProcessStartInfo ep = new ProcessStartInfo(SelfPath, "--all-users --repair-ui " + QuoteArg(rdir));
+              List<string> elev = new List<string> { "--repair-ui", rdir, "--all-users" };
+              if (forceHc) elev.Add("--hc");
+              ProcessStartInfo ep = new ProcessStartInfo(SelfPath, JoinArgsCli(elev.ToArray()));
               ep.UseShellExecute = true; ep.Verb = "runas";
+              ep.WorkingDirectory = Path.GetDirectoryName(SelfPath) ?? "";
               Process.Start(ep);
               return 0;
             }
-            catch { SafeError("全用户修复需要管理员权限。"); return 1; }
+            catch { SafeError("全用户修复需要管理员权限（可能取消了 UAC 提示）。"); return 1; }
           }
           Application.Run(new InstallerForm(false, null, rdir, true));
           return 0;
@@ -1708,22 +1813,12 @@ namespace TianGongSetup
           return 2;
         }
       }
-      if (args.Length >= 1 && args[0] == "--silent-install")
+      if (silentDir != null)
       {
         try
         {
-          if (args.Length < 2) throw new ArgumentException("用法：Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]");
-          string dir = args[1];
-          bool desktop = true;
-          bool repair = false;
-          for (int i = 2; i < args.Length; i++)
-          {
-            if (string.Equals(args[i], "--no-desktop", StringComparison.OrdinalIgnoreCase)) desktop = false;
-            else if (string.Equals(args[i], "--repair", StringComparison.OrdinalIgnoreCase)) repair = true;
-            else if (string.Equals(args[i], "--all-users", StringComparison.OrdinalIgnoreCase)) { }
-            else throw new ArgumentException("未知参数：" + args[i]);
-          }
-          Install(dir, desktop, repair, null);
+          // 静默安装不弹 UAC：--all-users 且非管理员时仍由 Install 拒绝并返回 1，便于部署脚本判断
+          Install(silentDir, !noDesktop, repair, null);
           return 0;
         }
         catch (Exception ex)
@@ -1733,20 +1828,16 @@ namespace TianGongSetup
           return 1;
         }
       }
-      if (args.Length >= 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "/?"))
-      {
-        MessageBox.Show("天工工作台 安装程序\n\n用法：Setup.exe\n      Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]\n      Setup.exe --all-users                 （管理员：为所有用户安装到 Program Files）\n      Setup.exe --repair-ui <目录>          （打开修复向导）\n\n静默安装返回码：0 成功，1 失败，2 参数错误", AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-        return 0;
-      }
-      if (args.Length >= 1 && args[0] == "--all-users")
+      if (allUsers)
       {
         if (!IsAdministrator())
         {
-          // 图形入口直接弹出 UAC 重新打开自身，而不是只打印一段普通用户看不到的错误。
+          // 图形入口直接弹出 UAC 重新打开自身，并完整保留用户原有参数（如 --hc、--all-users 的不同写法）
           try
           {
-            ProcessStartInfo ep = new ProcessStartInfo(SelfPath, "--all-users");
+            ProcessStartInfo ep = new ProcessStartInfo(SelfPath, JoinArgsCli(args));
             ep.UseShellExecute = true; ep.Verb = "runas";
+            ep.WorkingDirectory = Path.GetDirectoryName(SelfPath) ?? "";
             Process.Start(ep);
             return 0;
           }
@@ -1759,13 +1850,25 @@ namespace TianGongSetup
         Application.Run(new InstallerForm(false, null));
         return 0;
       }
-      if (args.Length >= 1 && args[0].StartsWith("--"))
-      {
-        SafeError("未知参数：" + args[0]);
-        return 2;
-      }
       Application.Run(new InstallerForm(false, null));
       return 0;
+    }
+
+    static string HelpText()
+    {
+      return "天工工作台 安装程序\n\n" +
+        "用法（参数顺序无关）：\n" +
+        "  Setup.exe                                          打开图形安装向导\n" +
+        "  Setup.exe --all-users                              为所有用户安装到 Program Files（非管理员会自动请求 UAC）\n" +
+        "  Setup.exe --all-users --hc                         同上，并强制高对比度配色\n" +
+        "  Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]\n" +
+        "                                                     静默安装（不弹界面、不弹 UAC；--all-users 需已具备管理员权限）\n" +
+        "  Setup.exe --repair-ui <目录> [--all-users]         打开修复向导；全用户安装自动经 UAC 提权\n" +
+        "  Setup.exe --help | -h | /?                         显示本帮助\n\n" +
+        "说明：\n" +
+        "  · --repair-ui 与 --silent-install 不能同时使用；--no-desktop / --repair 只能配合 --silent-install。\n" +
+        "  · 静默安装返回码：0 成功，1 安装失败（含权限不足），2 参数错误。\n" +
+        "  · 图形安装/修复返回码：0 成功，1 提权或参数失败，2 参数错误。";
     }
 #endif
   }
@@ -1939,21 +2042,37 @@ namespace TianGongSetup
     static bool Hc = false;
     public static bool HcMode { get { return Hc; } }
 
-    // 高对比度模式下改用 Windows 系统色，保证可读性与可访问性
+    // 高对比度模式下改用 Windows 系统色：文字/描边统一用系统前景色，主按钮用 Highlight/HighlightText，
+    // 避免装饰性金色/绿色/红色文字落在系统背景上对比度不足。
     public static void ApplySystemPalette() { ApplySystemPalette(SystemInformation.HighContrast); }
     public static void ApplySystemPalette(bool hc)
     {
       Hc = hc;
-      if (!Hc) return;
-      Bg = SystemColors.Window;
-      PanelBg = SystemColors.Control;
-      FieldBg = SystemColors.Window;
-      Line = SystemColors.WindowText;
-      Gold = SystemColors.Highlight;
-      TextCol = SystemColors.WindowText;
-      Muted = SystemColors.GrayText;
-      Green = SystemColors.HotTrack;
-      ErrorCol = Color.FromArgb(170, 0, 0);
+      if (Hc)
+      {
+        Bg = SystemColors.Window;
+        PanelBg = SystemColors.Control;
+        FieldBg = SystemColors.Window;
+        Line = SystemColors.WindowText;
+        Gold = SystemColors.WindowText;
+        TextCol = SystemColors.WindowText;
+        Muted = SystemColors.GrayText;
+        Green = SystemColors.WindowText;
+        ErrorCol = SystemColors.WindowText;
+      }
+      else
+      {
+        Bg = Color.FromArgb(11, 17, 28);
+        PanelBg = Color.FromArgb(16, 25, 41);
+        FieldBg = Color.FromArgb(12, 20, 34);
+        Line = Color.FromArgb(38, 52, 77);
+        Gold = Color.FromArgb(231, 183, 92);
+        TextCol = Color.FromArgb(232, 238, 246);
+        Muted = Color.FromArgb(139, 151, 171);
+        Green = Color.FromArgb(88, 201, 154);
+        ErrorCol = Color.FromArgb(230, 110, 120);
+      }
+      GoldBar.HighContrast = hc || SystemInformation.HighContrast;
     }
 
     readonly bool _uninstallMode;
@@ -2061,21 +2180,24 @@ namespace TianGongSetup
       Button b = new Button();
       b.Text = text; b.Font = UiFont(9.5f, primary ? FontStyle.Bold : FontStyle.Regular);
       b.FlatStyle = FlatStyle.Flat;
-      b.FlatAppearance.BorderSize = 0;
-      b.BackColor = primary ? Gold : PanelBg;
-      b.ForeColor = primary ? (Hc ? SystemColors.HighlightText : Bg) : TextCol;
+      b.FlatAppearance.BorderSize = Hc ? 1 : 0;
+      if (Hc) b.FlatAppearance.BorderColor = SystemColors.WindowText;
+      Color idleBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Gold : PanelBg);
+      Color hoverBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Color.FromArgb(246, 211, 138) : Color.FromArgb(26, 39, 61));
+      Color disabledBg = Hc ? SystemColors.Control : Color.FromArgb(22, 32, 50);
+      Color idleFg = primary ? (Hc ? SystemColors.HighlightText : Bg) : TextCol;
+      Color disabledFg = Hc ? SystemColors.GrayText : idleFg;
+      b.BackColor = idleBg;
+      b.ForeColor = idleFg;
       b.Cursor = Cursors.Hand;
       b.Bounds = new Rectangle(S(x), S(y), S(w), S(h));
       b.TabStop = true;
       b.UseVisualStyleBackColor = false;
-      Color hoverBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Color.FromArgb(246, 211, 138) : Color.FromArgb(26, 39, 61));
-      Color idleBg = Hc ? (primary ? SystemColors.Highlight : SystemColors.Control) : (primary ? Gold : PanelBg);
-      Color disabledBg = Hc ? SystemColors.Control : Color.FromArgb(22, 32, 50);
       b.MouseEnter += delegate { if (b.Enabled) b.BackColor = hoverBg; };
       b.MouseLeave += delegate { if (b.Enabled) b.BackColor = idleBg; };
       b.GotFocus += delegate { if (b.Enabled) b.BackColor = hoverBg; };
       b.LostFocus += delegate { if (b.Enabled) b.BackColor = idleBg; };
-      b.EnabledChanged += delegate { b.BackColor = b.Enabled ? idleBg : disabledBg; };
+      b.EnabledChanged += delegate { b.BackColor = b.Enabled ? idleBg : disabledBg; b.ForeColor = b.Enabled ? idleFg : disabledFg; };
       Controls.Add(b);
       return b;
     }
@@ -2083,10 +2205,17 @@ namespace TianGongSetup
     void BuildUi(string uninstallDir)
     {
       string existing = Program.ReadInstallLocation();
+      bool existingUsable = false;
+      if (!string.IsNullOrEmpty(existing))
+      {
+        try { existingUsable = Directory.Exists(Environment.ExpandEnvironmentVariables(existing)); }
+        catch { existingUsable = false; }
+      }
+      // 升级时优先沿用当前安装位置（含全用户自定义目录）；仅当登记为空或目录已失效时才回退默认目录
       string initialDir = _uninstallMode
         ? (uninstallDir ?? existing ?? Program.DefaultDir())
         : (!string.IsNullOrEmpty(_dirOverride) ? _dirOverride
-          : (Program.AllUsersMode ? Program.DefaultDir() : (!string.IsNullOrEmpty(existing) ? existing : Program.DefaultDir())));
+          : (existingUsable ? existing : Program.DefaultDir()));
 
       MakeLabel("天工工作台", 19, Hc ? TextCol : Color.FromArgb(244, 247, 252), FontStyle.Bold, 86, 22, 230, 34);
       MakeLabel("TIANGONG · AUTOMATION SUITE", 8.5f, Gold, FontStyle.Bold, 88, 56, 320, 18);
@@ -2109,7 +2238,7 @@ namespace TianGongSetup
       _closeBtn.Click += delegate { if (!_busy) Close(); };
 
       MakeLabel(_uninstallMode ? "卸载向导" : (_repairPreset ? "修复安装" : "安装向导"), 9.5f, Gold, FontStyle.Bold, 28, 108, 140, 20);
-      MakeLabel(_uninstallMode ? "确定要移除天工工作台吗？" : (_repairPreset ? "将按官方文件修复当前安装，并保留你修改过的脚本。" : "选择安装位置，然后点击「安装」。"), 10.5f, TextCol, FontStyle.Regular, 28, 128, 524, 24);
+      MakeLabel(_uninstallMode ? "确定要移除天工工作台吗？" : (_repairPreset ? "将用官方文件覆盖程序与同名内置脚本，保留你新增的文件。" : "选择安装位置，然后点击「安装」。"), 10.5f, TextCol, FontStyle.Regular, 28, 128, 524, 24);
       MakeLabel("安装位置", 8.8f, Muted, FontStyle.Regular, 28, 162, 120, 18);
 
       Panel pathHost = new Panel();

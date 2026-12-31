@@ -87,7 +87,7 @@ namespace QmModern {
     DispatcherTimer _timer;
     int _px, _py, _rgbVal;
 
-    static Color Accent { get { return (Color)ColorConverter.ConvertFromString("#E7B75C"); } }
+    static Color AccentColor { get { return Theme.Emphasis.Color; } }
 
     public ScreenPickerWindow(Func<bool> stop) {
       _stop = stop;
@@ -110,20 +110,20 @@ namespace QmModern {
       _canvas.ClipToBounds = true;
       Content = _canvas;
 
-      _vLine = new Line(); _vLine.Stroke = new SolidColorBrush(Accent); _vLine.StrokeThickness = 1; _vLine.IsHitTestVisible = false;
-      _hLine = new Line(); _hLine.Stroke = new SolidColorBrush(Accent); _hLine.StrokeThickness = 1; _hLine.IsHitTestVisible = false;
+      _vLine = new Line(); _vLine.Stroke = Theme.Emphasis; _vLine.StrokeThickness = 1; _vLine.IsHitTestVisible = false;
+      _hLine = new Line(); _hLine.Stroke = Theme.Emphasis; _hLine.StrokeThickness = 1; _hLine.IsHitTestVisible = false;
       _canvas.Children.Add(_vLine); _canvas.Children.Add(_hLine);
 
       // 顶部说明条
       _hint = new Border();
       _hint.CornerRadius = new CornerRadius(14);
-      _hint.Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x0B, 0x12, 0x20));
-      _hint.BorderBrush = new SolidColorBrush(Accent); _hint.BorderThickness = new Thickness(1);
+      _hint.Background = Theme.Bg1;
+      _hint.BorderBrush = Theme.Emphasis; _hint.BorderThickness = new Thickness(1);
       _hint.Padding = new Thickness(18, 10, 18, 10);
       _hint.IsHitTestVisible = false;
       StackPanel hs = new StackPanel(); hs.Orientation = Orientation.Horizontal;
-      TextBlock h1 = new TextBlock(); h1.Text = "屏幕取色器"; h1.FontFamily = new FontFamily(Ui.DisplayFont); h1.FontSize = 15; h1.FontWeight = FontWeights.Bold; h1.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6)); h1.VerticalAlignment = VerticalAlignment.Center;
-      TextBlock h2 = new TextBlock(); h2.Text = "　左键复制坐标 x, y　·　右键复制颜色 #RRGGBB　·　Esc 取消"; h2.FontSize = 12; h2.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4)); h2.VerticalAlignment = VerticalAlignment.Center;
+      TextBlock h1 = new TextBlock(); h1.Text = "屏幕取色器"; h1.FontFamily = new FontFamily(Ui.DisplayFont); h1.FontSize = 15; h1.FontWeight = FontWeights.Bold; h1.Foreground = Theme.Text1; h1.VerticalAlignment = VerticalAlignment.Center;
+      TextBlock h2 = new TextBlock(); h2.Text = "　左键复制坐标 x, y　·　右键复制颜色 #RRGGBB　·　Esc 取消"; h2.FontSize = 12; h2.Foreground = Theme.Text2; h2.VerticalAlignment = VerticalAlignment.Center;
       hs.Children.Add(h1); hs.Children.Add(h2);
       _hint.Child = hs;
       _canvas.Children.Add(_hint);
@@ -132,18 +132,18 @@ namespace QmModern {
       _panel = new Border();
       _panel.Width = 236;
       _panel.CornerRadius = new CornerRadius(14);
-      _panel.Background = new SolidColorBrush(Color.FromArgb(0xF5, 0x0C, 0x14, 0x22));
-      _panel.BorderBrush = new SolidColorBrush(Accent); _panel.BorderThickness = new Thickness(1);
+      _panel.Background = Theme.Bg1;
+      _panel.BorderBrush = Theme.Emphasis; _panel.BorderThickness = new Thickness(1);
       _panel.Padding = new Thickness(10, 8, 10, 8);
       _panel.IsHitTestVisible = false;
       Grid pg = new Grid();
       pg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       pg.ColumnDefinitions.Add(new ColumnDefinition());
-      _swatch = new Border(); _swatch.Width = 34; _swatch.Height = 34; _swatch.CornerRadius = new CornerRadius(7); _swatch.BorderBrush = new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6)); _swatch.BorderThickness = new Thickness(1); _swatch.VerticalAlignment = VerticalAlignment.Center;
+      _swatch = new Border(); _swatch.Width = 34; _swatch.Height = 34; _swatch.CornerRadius = new CornerRadius(7); _swatch.BorderBrush = Theme.Border2; _swatch.BorderThickness = new Thickness(1); _swatch.VerticalAlignment = VerticalAlignment.Center;
       StackPanel pt = new StackPanel(); pt.Margin = new Thickness(10, 0, 0, 0); pt.VerticalAlignment = VerticalAlignment.Center;
-      _coord = new TextBlock(); _coord.FontFamily = new FontFamily(Ui.NumFont); _coord.FontSize = 12.5; _coord.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6));
-      _hex = new TextBlock(); _hex.FontFamily = new FontFamily(Ui.NumFont); _hex.FontSize = 16; _hex.FontWeight = FontWeights.Bold; _hex.Foreground = new SolidColorBrush(Accent); _hex.Margin = new Thickness(0, 2, 0, 1);
-      _rgb = new TextBlock(); _rgb.FontSize = 10.5; _rgb.Foreground = new SolidColorBrush(Color.FromRgb(0x8C, 0x9A, 0xB2));
+      _coord = new TextBlock(); _coord.FontFamily = new FontFamily(Ui.NumFont); _coord.FontSize = 12.5; _coord.Foreground = Theme.Text1;
+      _hex = new TextBlock(); _hex.FontFamily = new FontFamily(Ui.NumFont); _hex.FontSize = 16; _hex.FontWeight = FontWeights.Bold; _hex.Foreground = Theme.Emphasis; _hex.Margin = new Thickness(0, 2, 0, 1);
+      _rgb = new TextBlock(); _rgb.FontSize = 10.5; _rgb.Foreground = Theme.Text3;
       pt.Children.Add(_coord); pt.Children.Add(_hex); pt.Children.Add(_rgb);
       Ui.Place(pg, _swatch, 0, 0); Ui.Place(pg, pt, 1, 0);
       _panel.Child = pg;

@@ -149,6 +149,34 @@ try {
   # ---------- 0. GUI smoke：依次构造/释放安装、卸载、高对比度安装/卸载窗体（仅 DevTools 可用） ----------
   $code = Invoke-Exe $Setup @('--ui-smoke')
   Check '图形安装/卸载向导构造与高对比度 smoke' ($code -eq 0) "exit=$code"
+  $quoteOut = Join-Path $work 'cli_quote.txt'
+  $code = Invoke-Exe $Setup @('--test-cli-quote', $quoteOut)
+  $quoteGot = if (Test-Path -LiteralPath $quoteOut) { [IO.File]::ReadAllText($quoteOut) } else { '' }
+  $quoteExp = '"C:\a b\\" plain "x\"y" ""'
+  Check '命令行引号转义：结尾反斜杠翻倍/空参数/引号参数' ($code -eq 0 -and $quoteGot -eq $quoteExp) "got=$quoteGot"
+
+  # 服务目录 ACL 规则（无需管理员即可验证：在临时目录上应用与全用户安装相同的 ACL）
+  $aclDir = Join-Path $work 'acl service'
+  $code = Invoke-Exe $Setup @('--test-service-acl', $aclDir)
+  $acl = $null; $usersRule = $null
+  if (Test-Path -LiteralPath $aclDir) {
+    $acl = Get-Acl -LiteralPath $aclDir
+    foreach ($r in $acl.Access) {
+      try { $sid = $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+      if ($sid -eq 'S-1-5-32-545' -and $r.AccessControlType -eq 'Allow') { $usersRule = $r; break }
+    }
+  }
+  $userRights = if ($usersRule) { [int]$usersRule.FileSystemRights } else { -1 }
+  $aclOk = ($code -eq 0) -and $acl -and ($acl.AreAccessRulesProtected -eq $true) -and $usersRule -and (($userRights -band 0x200A9) -eq 0x200A9) -and (($userRights -band 0xD0156) -eq 0)
+  Check '服务目录 ACL：Users 仅读取执行、无写删权限、继承已保护' $aclOk "exit=$code protected=$($acl.AreAccessRulesProtected) rights=$userRights"
+  try {
+    if ($acl) {
+      $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+      Set-Acl -LiteralPath $aclDir -AclObject $acl
+      Remove-Item -LiteralPath $aclDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  } catch { }
 
   # ---------- 1. 全新安装（冲突快捷方式备份、特殊路径、日志） ----------
   $app1 = Join-Path $work '应用 100% & 测试'
@@ -177,7 +205,7 @@ try {
   $logPath = Join-Path $sandbox 'logs\setup.log'
   Check '安装日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
   $st = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest1.txt')
-  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 36) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
+  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 57) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
   Check '自测报告版本号与程序版本一致' ($st.Header -like "*v$ver*") $st.Header
   $appLog = Join-Path $env:LOCALAPPDATA 'TianGong\logs\app.log'
   Check '主程序日志写入 %LOCALAPPDATA%\\TianGong\\logs' (Test-Path -LiteralPath $appLog)
@@ -216,7 +244,10 @@ try {
   Check '修复安装恢复官方脚本内容' (-not $afterRepair.Contains('e2e-user-edit-marker')) $official.Name
   Check '修复安装保留用户新增脚本' (Test-Path -LiteralPath $custom)
   $st2 = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest2.txt')
-  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 36) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
+  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 57) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
+  # 参数顺序无关：选项写在 --silent-install 之前、目录之后混排都应被识别
+  $code = Invoke-Exe $Setup @('--no-desktop', '--hc', '--silent-install', $app1, '--repair')
+  Check '静默安装参数顺序无关（--no-desktop/--hc 在 --silent-install 之前）' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $app1 '天工工作台.exe'))) "exit=$code"
 
   # ---------- 4. 崩溃恢复：非法 journal 拒绝；合法 journal 回滚文件并清理临时目录 ----------
   $unsafeDir = Join-Path $work 'unsafe_target'
@@ -268,6 +299,16 @@ try {
     Check '管理员全用户静默安装返回 0' ($code -eq 0) "exit=$code"
     $regAll = Get-ItemProperty -LiteralPath "$testRegHklm\Uninstall" -ErrorAction SilentlyContinue
     Check '全用户安装写入 HKLM 卸载项与程序文件' ($regAll -and $regAll.DisplayVersion -eq $ver -and (Test-Path -LiteralPath (Join-Path $au '天工工作台.exe')) -and (Test-Path -LiteralPath (Join-Path $service 'uninstall.exe'))) "ver=$($regAll.DisplayVersion)"
+    # 服务目录 ACL：保护继承，仅 Administrators/SYSTEM 全控，BUILTIN\Users 仅 ReadAndExecute 无任何写/删权限
+    $acl = Get-Acl -LiteralPath $service
+    $usersRule = $null
+    foreach ($r in $acl.Access) {
+      try { $sid = $r.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+      if ($sid -eq 'S-1-5-32-545' -and $r.AccessControlType -eq 'Allow') { $usersRule = $r; break }
+    }
+    $userRights = if ($usersRule) { [int]$usersRule.FileSystemRights } else { -1 }
+    $aclOk = ($acl.AreAccessRulesProtected -eq $true) -and $usersRule -and (($userRights -band 0x200A9) -eq 0x200A9) -and (($userRights -band 0xD0156) -eq 0)
+    Check '全用户服务目录 ACL：Users 只读执行、无写权限、继承已保护' $aclOk "protected=$($acl.AreAccessRulesProtected) rights=$userRights"
     $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $au)
     Check '全用户静默卸载返回 0' ($code -eq 0) "exit=$code"
     Check '全用户卸载清理 HKLM 项与程序文件' ((-not (Test-Path -LiteralPath "$testRegHklm\Uninstall")) -and (-not (Test-Path -LiteralPath (Join-Path $au '天工工作台.exe'))))
@@ -285,6 +326,16 @@ try {
   finally { Remove-Item Env:TIANGONG_TEST_FORCE_NONADMIN -ErrorAction SilentlyContinue }
   Check '非管理员使用 --all-users 被拒绝（非 0 退出）' ($code -ne 0) "exit=$code"
   Check '被拒绝的全用户安装不创建安装目录' (-not (Test-Path -LiteralPath $na))
+
+  # ---------- 8. 命令行参数边界：未知参数 / 缺少目录 / 互斥 / 依赖参数 ----------
+  $code = Invoke-Exe $Setup @('--definitely-unknown')
+  Check '未知参数返回参数错误（退出码 2）' ($code -eq 2) "exit=$code"
+  $code = Invoke-Exe $Setup @('--silent-install')
+  Check '--silent-install 缺少目录返回退出码 2' ($code -eq 2) "exit=$code"
+  $code = Invoke-Exe $Setup @('--no-desktop')
+  Check '--no-desktop 未配合 --silent-install 返回退出码 2' ($code -eq 2) "exit=$code"
+  $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'x'), '--silent-install', (Join-Path $work 'y'))
+  Check '--repair-ui 与 --silent-install 互斥返回退出码 2' ($code -eq 2) "exit=$code"
 }
 finally {
   Remove-Item Env:TIANGONG_TEST_ROOT -ErrorAction SilentlyContinue

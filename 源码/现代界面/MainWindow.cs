@@ -54,14 +54,18 @@ namespace QmModern {
     Dictionary<int, string> _scriptHotkeyPaths = new Dictionary<int, string>();
     Dictionary<string, int> _scriptHotkeyIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     Dictionary<int, int> _scriptHotkeyVks = new Dictionary<int, int>(); // id -> 已注册的功能键 VK
+    Dictionary<string, string> _scriptHotkeyStatus = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // 脚本路径 -> 热键注册状态
     int _nextScriptHk = 100;
     int _stopHotkeyVk = 0; // 当前注册的脚本停止热键（id = 3）
     const int HkIdScriptStop = 3;
     string _lastStopHotkeyWarning = "";
     bool _recorderHotkeysSuspended = false;
+    bool _skipClosePrompt = false;
+    bool _configFailNotified = false;
 
     public MainWindow() {
       Config.Load();
+      Config.SaveFailed = OnConfigSaveFailed;
       InitScriptDirectory();
       Engine.RecorderDir = ScriptDir;
       if (Tools.Get(Config.Selected) == null || Config.Selected == "lock" || Config.Selected == "picker" || Config.Selected == "recorder" || Config.Selected == "ruler") Config.Selected = "clicker";
@@ -98,7 +102,9 @@ namespace QmModern {
       };
 
       Closing += delegate (object s, CancelEventArgs e) {
-        if (_editor != null && _page == "editor" && !_editor.TryLeave()) e.Cancel = true;
+        if (!_skipClosePrompt && _editor != null && _page == "editor" && !_editor.TryLeave()) { e.Cancel = true; return; }
+        if (Engine.ActiveId == "recorder") Engine.StopAndWaitForRecorder(3000);
+        Config.FlushPendingSave();
       };
       Loaded += OnLoaded;
       StateChanged += OnStateChanged;
@@ -111,7 +117,18 @@ namespace QmModern {
           }
         } catch { }
         Engine.StopAll();
+        Config.SaveFailed = null;
       };
+    }
+
+    void OnConfigSaveFailed(string msg) {
+      if (_configFailNotified || _skipClosePrompt) return;
+      _configFailNotified = true;
+      try {
+        Dispatcher.BeginInvoke(new Action(delegate {
+          ShowNotice("设置保存失败", "无法写入配置文件：" + msg + "\r\n本次运行的修改暂存在内存中，请检查磁盘空间与目录权限。", Theme.Danger.Color, 7);
+        }));
+      } catch { }
     }
 
     #region 界面构建
@@ -174,18 +191,59 @@ namespace QmModern {
       }
     }
 
+    const string DeletedBuiltinsFile = ".deleted-builtins";
+
+    static HashSet<string> ReadDeletedBuiltins(string dst) {
+      HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      try {
+        string tomb = Path.Combine(dst, DeletedBuiltinsFile);
+        if (!File.Exists(tomb)) return set;
+        foreach (string raw in File.ReadAllLines(tomb, Encoding.UTF8)) {
+          string s = (raw ?? "").Trim().Replace('\\', '/').TrimStart('/');
+          if (s.Length == 0 || s.StartsWith("#")) continue;
+          set.Add(s);
+        }
+      } catch { }
+      return set;
+    }
+
+    /// <summary>用户删除内置脚本后写入墓碑，全用户/回退脚本库下次启动时不再自动复活该脚本；用户自行新增的文件不受影响。</summary>
+    public void RecordDeletedScript(string fileName) {
+      if (string.IsNullOrEmpty(fileName) || !UsingUserScriptDir) return;
+      try {
+        string name = Path.GetFileName(fileName);
+        if (string.IsNullOrEmpty(name)) return;
+        if (!File.Exists(Path.Combine(BuiltinScriptDir, name))) return; // 只记录删除的确实是内置脚本
+        string dst = ScriptDir;
+        HashSet<string> deleted = ReadDeletedBuiltins(dst);
+        if (!deleted.Add(name)) return;
+        Directory.CreateDirectory(dst);
+        List<string> lines = new List<string>(deleted);
+        lines.Sort(StringComparer.OrdinalIgnoreCase);
+        File.WriteAllLines(Path.Combine(dst, DeletedBuiltinsFile), lines.ToArray(), new UTF8Encoding(false));
+      } catch (Exception ex) { Program.Log("RecordDeletedScript warn: " + ex.Message); }
+    }
+
     static void SeedScripts(string src, string dst) {
+      SeedScriptsCore(src, dst, "", ReadDeletedBuiltins(dst));
+    }
+
+    static void SeedScriptsCore(string src, string dst, string relBase, HashSet<string> deleted) {
       if (!Directory.Exists(src)) return;
       Directory.CreateDirectory(dst);
       foreach (string file in Directory.GetFiles(src)) {
-        string target = Path.Combine(dst, Path.GetFileName(file));
+        string name = Path.GetFileName(file);
+        string rel = relBase.Length > 0 ? relBase + "/" + name : name;
+        if (deleted != null && deleted.Contains(rel)) continue; // 用户已删除的内置脚本，不再复制复活
+        string target = Path.Combine(dst, name);
         if (File.Exists(target)) continue; // 不覆盖用户已修改的同名脚本
-        try { File.Copy(file, target); } catch (Exception ex) { Program.Log("SeedScripts skip " + Path.GetFileName(file) + ": " + ex.Message); }
+        try { File.Copy(file, target); } catch (Exception ex) { Program.Log("SeedScripts skip " + name + ": " + ex.Message); }
       }
       foreach (string sub in Directory.GetDirectories(src)) {
         string name = Path.GetFileName(sub);
         if (name.Equals("_回收站", StringComparison.OrdinalIgnoreCase)) continue;
-        try { SeedScripts(sub, Path.Combine(dst, name)); } catch (Exception ex) { Program.Log("SeedScripts sub warn: " + ex.Message); }
+        string relDir = relBase.Length > 0 ? relBase + "/" + name : name;
+        try { SeedScriptsCore(sub, Path.Combine(dst, name), relDir, deleted); } catch (Exception ex) { Program.Log("SeedScripts sub warn: " + ex.Message); }
       }
     }
 
@@ -252,7 +310,7 @@ namespace QmModern {
       StackPanel ec = new StackPanel();
       StackPanel etagRow = new StackPanel(); etagRow.Orientation = Orientation.Horizontal; etagRow.VerticalAlignment = VerticalAlignment.Center;
       etagRow.Margin = new Thickness(0, 0, 0, 8);
-      FrameworkElement etagIco = Ui.Icon("cpu", 12, Theme.Accent); etagIco.Margin = new Thickness(0, 0, 6, 0);
+      FrameworkElement etagIco = Ui.Icon("cpu", 12, Theme.Emphasis); etagIco.Margin = new Thickness(0, 0, 6, 0);
       TextBlock etag = Ui.Mono("Q-INTERP", 9.5, Theme.Text3, true); etag.TextTrimming = TextTrimming.None;
       etagRow.Children.Add(etagIco); etagRow.Children.Add(etag);
       StackPanel erow = new StackPanel(); erow.Orientation = Orientation.Horizontal;
@@ -285,7 +343,7 @@ namespace QmModern {
       header.ColumnDefinitions.Add(new ColumnDefinition());
       header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       StackPanel hLeft = new StackPanel();
-      _kicker = Ui.Mono("", 10.5, Theme.Accent, true);
+      _kicker = Ui.Mono("", 10.5, Theme.Emphasis, true);
       _kicker.Margin = new Thickness(0, 0, 0, 7);
       _kicker.TextTrimming = TextTrimming.None;
       _title = Ui.Serif("", 32, Theme.Text1, true);
@@ -329,7 +387,7 @@ namespace QmModern {
       _brandSep = new Rectangle(); _brandSep.Width = 1; _brandSep.Height = 14; _brandSep.Fill = Theme.TitleDim; _brandSep.Opacity = 0.55; _brandSep.Margin = new Thickness(12, 0, 12, 0); _brandSep.VerticalAlignment = VerticalAlignment.Center;
       _brandMeta = Ui.Mono(Config.BrandMeta ?? "", 9.5, Theme.TitleDim, false); _brandMeta.VerticalAlignment = VerticalAlignment.Center; _brandMeta.TextTrimming = TextTrimming.None;
       Border bstamp = new Border(); bstamp.Background = Theme.AccentSoft; bstamp.BorderBrush = Theme.Accent; bstamp.BorderThickness = new Thickness(1); bstamp.CornerRadius = new CornerRadius(4); bstamp.Padding = new Thickness(7, 1, 7, 2); bstamp.Margin = new Thickness(12, 0, 0, 0); bstamp.VerticalAlignment = VerticalAlignment.Center;
-      TextBlock stampText = Ui.Mono("PRO", 8.5, Theme.Accent, true); stampText.TextTrimming = TextTrimming.None;
+      TextBlock stampText = Ui.Mono("PRO", 8.5, Theme.Emphasis, true); stampText.TextTrimming = TextTrimming.None;
       bstamp.Child = stampText;
       brand.Children.Add(logo); brand.Children.Add(_brandName); brand.Children.Add(_brandSep); brand.Children.Add(_brandMeta); brand.Children.Add(bstamp);
       Ui.Place(bar, brand, 0, 0);
@@ -453,7 +511,14 @@ namespace QmModern {
 
     #region 编辑器导航
     public void ShowEditor(ScriptItem item) {
-      _editor.Load(item);
+      try {
+        _editor.Load(item);
+      } catch (Exception ex) {
+        Program.Log("ShowEditor load fail: " + ex.Message);
+        QDialogs.Message("无法打开脚本：" + ex.Message);
+        if (_library != null) _library.Reload();
+        return;
+      }
       _page = "";
       ShowPage("editor", true);
       _title.Text = _editor.Title;
@@ -501,6 +566,9 @@ namespace QmModern {
       _scriptHotkeyVks.Clear();
       _nextScriptHk = 100;
       _recorderHotkeysSuspended = true;
+      // 脚本库胶囊同步显示“录制中暂停”，录制结束后 RegisterScriptHotkeys + Reload 会刷新为真实注册结果
+      foreach (string key in new List<string>(_scriptHotkeyStatus.Keys)) _scriptHotkeyStatus[key] = "未注册：录制中暂停";
+      if (_library != null) _library.Reload();
     }
     public void SelectTool(string id) {
       if (id == SelectedTool) return;
@@ -520,37 +588,43 @@ namespace QmModern {
       StartTool(toolId);
     }
 
-    /// <summary>去掉字符串字面量与注释，避免 MsgBox "RunApp" 之类的文本被误判为风险指令。</summary>
-    static string StripStringsAndComments(string code) {
-      StringBuilder sb = new StringBuilder();
+    static string StripQuotedLiterals(string text) {
+      StringBuilder sb = new StringBuilder(text.Length);
       bool inStr = false;
-      int i = 0, n = code.Length;
-      while (i < n) {
-        char ch = code[i];
+      for (int i = 0; i < text.Length; i++) {
+        char ch = text[i];
         if (inStr) {
           if (ch == '"') {
-            if (i + 1 < n && code[i + 1] == '"') { i += 2; continue; }
-            inStr = false; sb.Append(' '); i++; continue;
+            if (i + 1 < text.Length && text[i + 1] == '"') { i++; continue; }
+            inStr = false;
           }
-          if (ch == '\n' || ch == '\r') { inStr = false; sb.Append('\n'); }
-          i++; continue;
-        }
-        if (ch == '"') { inStr = true; i++; continue; }
-        if (ch == '\'') {
-          while (i < n && code[i] != '\n' && code[i] != '\r') i++;
-          continue;
-        }
-        sb.Append(ch); i++;
+          sb.Append(' ');
+        } else if (ch == '"') {
+          inStr = true; sb.Append(' ');
+        } else sb.Append(ch);
       }
-      string noStrings = sb.ToString();
-      // 整行的 REM 注释
-      return Regex.Replace(noStrings, @"(?im)^[ \t]*REM\b[^\n\r]*", "");
+      return sb.ToString();
+    }
+
+    /// <summary>用 Q 词法拆分语句后去掉字符串字面量与注释；Q 中 REM 是标签语句而非行注释，只跳过该条语句本身。</summary>
+    static string StripStringsAndComments(string code) {
+      if (string.IsNullOrEmpty(code)) return "";
+      List<StmtLine> lines = QLexer.SplitStatements(new List<string>(code.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')));
+      StringBuilder sb = new StringBuilder();
+      foreach (StmtLine sl in lines) {
+        string t = StripQuotedLiterals(sl.Text ?? "").Trim();
+        if (t.Length == 0) continue;
+        if (t.Length >= 3 && t.StartsWith("REM", StringComparison.OrdinalIgnoreCase) && (t.Length == 3 || char.IsWhiteSpace(t[3]))) continue;
+        sb.AppendLine(t);
+      }
+      return sb.ToString();
     }
 
     /// <summary>检测脚本中可能影响系统的指令；返回风险说明，无风险返回 null。字符串内文字与注释不参与判断。</summary>
     public static string DescribeScriptRisks(string code) {
       if (string.IsNullOrEmpty(code)) return null;
       string stripped = StripStringsAndComments(code);
+      if (stripped.Length == 0) return null;
       bool runApp = Regex.IsMatch(stripped, @"\bRunApp\b", RegexOptions.IgnoreCase);
       bool shellObj = Regex.IsMatch(stripped, @"\bCreateObject\b|\bWScript\.Shell\b", RegexOptions.IgnoreCase);
       if (!runApp && !shellObj) return null;
@@ -561,12 +635,12 @@ namespace QmModern {
     }
 
     /// <summary>统一的脚本启动入口：风险指令确认 → Engine.StartScript。返回 false 表示用户在确认框里取消。</summary>
-    public bool StartScriptChecked(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName) {
+    public bool StartScriptChecked(string name, string code, int repeatType, int repeatNumber, string scriptDir, string stopKeyName, IDictionary<string, object> initialVars = null) {
       string risks = DescribeScriptRisks(code);
       if (risks != null) {
         if (!QDialogs.Ask("运行脚本前确认", "脚本「" + name + "」包含可能影响系统的指令：\n\n" + risks + "\n\n只有在你信任脚本来源并理解其内容时才继续运行。", "仍要运行", "取消")) return false;
       }
-      Engine.StartScript(name, code, repeatType, repeatNumber, scriptDir, stopKeyName);
+      Engine.StartScript(name, code, repeatType, repeatNumber, scriptDir, stopKeyName, initialVars);
       return true;
     }
 
@@ -578,7 +652,7 @@ namespace QmModern {
         string name = Path.GetFileNameWithoutExtension(path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
-        StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey);
+        StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey, QInterpreter.VarsFromDoc(doc));
       } catch (Exception ex) {
         Program.Log("RunScriptFile fail: " + ex.Message);
         QDialogs.Message("无法运行脚本：" + ex.Message);
@@ -591,7 +665,7 @@ namespace QmModern {
       try { if (Directory.Exists(ScriptDir)) count = Directory.GetFiles(ScriptDir, "*.Q").Length; } catch { }
       bool busy = Engine.ActiveKind == "script";
       _engineState.Text = busy ? "运行中" : "就绪";
-      _engineState.Foreground = busy ? Theme.Accent : Theme.Success;
+      _engineState.Foreground = busy ? Theme.Emphasis : Theme.Success;
       _engineDot.Fill = busy ? Theme.Accent : Theme.Success;
       _engineSub.Text = "Q 语言解释器 · 工具 " + Tools.All.Length + " 个\r\n脚本库 " + count + " 个脚本";
     }
@@ -605,34 +679,39 @@ namespace QmModern {
       if (_recorderHotkeysSuspended && Engine.ActiveId != "recorder") {
         _recorderHotkeysSuspended = false;
         RegisterScriptHotkeys();
+        if (_library != null) _library.Reload(); // 恢复脚本热键后刷新真实注册状态胶囊
       }
       SyncScriptStopHotkey();
       HandlePendingRecorder();
     }
 
     void HandlePendingRecorder() {
-      string empty = Engine.PendingRecorderEmpty;
-      if (empty != null) {
-        Engine.PendingRecorderEmpty = null;
-        string msg = empty == "1" ? "没有录制到任何操作（鼠标左/右键或键盘按键）。" : empty;
-        ShowNotice("录制结束", msg, Theme.ToolAccent[6], 4);
-      }
-      string path = Engine.PendingRecorderPath;
-      if (!string.IsNullOrEmpty(path)) {
-        Engine.PendingRecorderPath = null;
-        int steps = Engine.PendingRecorderSteps;
+      Engine.RecorderOutcome[] outcomes = Engine.TakeRecorderOutcomes();
+      if (outcomes == null || outcomes.Length == 0) return;
+      foreach (Engine.RecorderOutcome o in outcomes) {
+        if (o == null) continue;
+        if (string.IsNullOrEmpty(o.Path)) {
+          string msg = o.Message == "1" ? "没有录制到任何操作（鼠标左/右键或键盘按键）。" : (string.IsNullOrEmpty(o.Message) ? "录制未生成脚本。" : o.Message);
+          ShowNotice("录制结束", msg, Theme.ToolAccent[6], 4);
+          continue;
+        }
         try {
           if (_library != null) _library.Reload();
+          // 已开始录制新宏时不要抢焦点打开编辑器，只刷新脚本库并提示
+          if (Engine.ActiveId == "recorder") {
+            ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(o.Path) + "\r\n共记录 " + o.Steps + " 个动作。当前正在录制新宏，未自动打开编辑器，可到脚本库中手动打开。", Theme.ToolAccent[6], 6);
+            continue;
+          }
           // 当前编辑器有未保存修改时先询问，取消则不要覆盖正在编辑的内容
           if (_editor != null && _page == "editor" && _editor.IsDirty) {
             if (!_editor.TryLeave()) {
-              ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(path) + "\r\n共记录 " + steps + " 个动作。当前编辑器有未保存修改，未自动打开，请到脚本库中手动打开。", Theme.ToolAccent[6], 6);
-              return;
+              ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(o.Path) + "\r\n共记录 " + o.Steps + " 个动作。当前编辑器有未保存修改，未自动打开，请到脚本库中手动打开。", Theme.ToolAccent[6], 6);
+              continue;
             }
           }
-          ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(path) + "\r\n共记录 " + steps + " 个动作，已打开编辑器。", Theme.Accent.Color, 4);
+          ShowNotice("录制完成", "已生成脚本：" + Path.GetFileName(o.Path) + "\r\n共记录 " + o.Steps + " 个动作，已打开编辑器。", Theme.Accent.Color, 4);
           ScriptItem it = new ScriptItem();
-          it.FilePath = path; it.Name = Path.GetFileNameWithoutExtension(path);
+          it.FilePath = o.Path; it.Name = Path.GetFileNameWithoutExtension(o.Path);
           ShowEditor(it);
         } catch (Exception ex) { Program.Log("HandlePendingRecorder err: " + ex.Message); }
       }
@@ -696,6 +775,37 @@ namespace QmModern {
       }
     }
 
+    static string HotkeyStatusKey(string path) {
+      try { return Path.GetFullPath(path); } catch { return path ?? ""; }
+    }
+
+    /// <summary>脚本库胶囊显示用：返回脚本启动热键的真实注册状态（"启动 F10" 或 "未注册：…"）；尚未注册扫描时返回 null。</summary>
+    public string ScriptHotkeyStatus(string path) {
+      if (string.IsNullOrEmpty(path)) return null;
+      string st;
+      return _scriptHotkeyStatus.TryGetValue(HotkeyStatusKey(path), out st) ? st : null;
+    }
+
+    /// <summary>编辑器中选择启动热键时即时校验：与全局保留键或其他已启用脚本冲突时返回说明，否则返回空字符串。</summary>
+    public string ScriptHotkeyConflict(string path, int vk) {
+      if (vk == 0) return "";
+      if (!IsValidScriptFunctionKey(vk)) {
+        return (vk == 0x77 || vk == 0x78) ? "F" + (vk - 111) + " 已被全局快捷键占用（F8 启动/停止工具、F9 全部停止）" : "启动热键只能是 F1–F12";
+      }
+      try {
+        if (Directory.Exists(ScriptDir)) {
+          string selfKey = string.IsNullOrEmpty(path) ? "" : HotkeyStatusKey(path);
+          foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
+            if (selfKey.Length > 0 && string.Equals(HotkeyStatusKey(f), selfKey, StringComparison.OrdinalIgnoreCase)) continue;
+            QScriptDoc other;
+            try { other = QScriptDoc.Load(f); } catch { continue; }
+            if (other.Enabled && other.BeginHotkey == vk) return "F" + (vk - 111) + " 已被脚本「" + Path.GetFileNameWithoutExtension(f) + "」使用";
+          }
+        }
+      } catch { }
+      return "";
+    }
+
     /// <summary>扫描脚本库中「启用启动热键」的脚本并注册全局热键（id 100+）。</summary>
     public void RegisterScriptHotkeys() {
       if (_hwnd == IntPtr.Zero) return;
@@ -704,6 +814,7 @@ namespace QmModern {
       _scriptHotkeyPaths.Clear();
       _scriptHotkeyIds.Clear();
       _scriptHotkeyVks.Clear();
+      _scriptHotkeyStatus.Clear();
       _nextScriptHk = 100;
       List<string> failures = new List<string>();
       try {
@@ -713,20 +824,25 @@ namespace QmModern {
           try { doc = QScriptDoc.Load(f); } catch { continue; }
           if (!doc.Enabled) continue;
           string sname = Path.GetFileNameWithoutExtension(f);
+          string key = HotkeyStatusKey(f);
           int vk = doc.BeginHotkey;
           if (vk == 0) {
+            _scriptHotkeyStatus[key] = "未注册：未设置启动键";
             failures.Add("脚本「" + sname + "」已启用启动热键，但未设置具体功能键（只能是 F1–F12，且 F8/F9 已保留），未注册。");
             continue;
           }
           if (vk < 112 || vk > 123) {
+            _scriptHotkeyStatus[key] = "未注册：热键无效";
             failures.Add("脚本「" + sname + "」的启动热键无效（只能是 F1–F12），未注册。");
             continue;
           }
           if (vk == 0x77 || vk == 0x78) {
+            _scriptHotkeyStatus[key] = "未注册：F" + (vk - 111) + " 被全局占用";
             failures.Add("F" + (vk - 111) + " 与全局 F8/F9 冲突，脚本「" + sname + "」未注册。");
             continue;
           }
           if (_scriptHotkeyVks.ContainsValue(vk)) {
+            _scriptHotkeyStatus[key] = "未注册：F" + (vk - 111) + " 重复";
             failures.Add("F" + (vk - 111) + " 与已启用的其他脚本启动热键重复，脚本「" + sname + "」未注册。");
             continue;
           }
@@ -736,8 +852,10 @@ namespace QmModern {
             _scriptHotkeyPaths[id] = f;
             _scriptHotkeyIds[f] = id;
             _scriptHotkeyVks[id] = vk;
+            _scriptHotkeyStatus[key] = "启动 F" + (vk - 111);
             Program.Log("ScriptHotkey F" + (vk - 111) + " -> " + Path.GetFileName(f));
           } else {
+            _scriptHotkeyStatus[key] = "未注册：F" + (vk - 111) + " 被占用";
             failures.Add("F" + (vk - 111) + " 注册失败（与系统或其他程序热键冲突）：「" + sname + "」。");
           }
         }
@@ -751,6 +869,7 @@ namespace QmModern {
       } else {
         _lastHotkeyWarning = "";
       }
+      if (_library != null) _library.SyncEngine();
     }
 
     /// <summary>保存脚本前校验热键配置：F8/F9 保留、启用必须有启动键、启动/停止不能相同、不能与其他已启用脚本重复。</summary>
@@ -830,7 +949,7 @@ namespace QmModern {
       Config.SideWidth = w;
       if (_sideCol != null) _sideCol.Width = new GridLength(w);
       if (_appearance != null) _appearance.SyncFromState();
-      Config.Save();
+      Config.SaveDebounced(); // 拖动滑块/输入时高频触发，防抖写入
     }
 
     public void SetBrand(string name, string meta) {
@@ -838,7 +957,23 @@ namespace QmModern {
       Config.BrandMeta = Config.CleanText(meta, 40);
       ApplyBrand();
       if (_appearance != null) _appearance.RefreshPreview();
-      Config.Save();
+      Config.SaveDebounced(); // 逐字符输入时防抖写入
+    }
+
+    /// <summary>设置页「以管理员身份重启」：先确认未保存修改，再提权重启；取消或提权失败都保留当前窗口，不丢失正在编辑的内容。</summary>
+    public bool RelaunchElevated() {
+      if (PlatformServices.IsAdministrator()) return true;
+      if (_editor != null && _page == "editor" && !_editor.TryLeave()) return false;
+      Config.FlushPendingSave();
+      bool launched = false;
+      try { launched = PlatformServices.TryRelaunchElevated(); } catch (Exception ex) { Program.Log("RelaunchElevated fail: " + ex.Message); }
+      if (!launched) {
+        QDialogs.Message("无法以管理员身份重启：系统未能启动管理员实例（可能取消了用户账户控制提示，或当前环境不允许提权）。当前窗口与未保存内容已保留。");
+        return false;
+      }
+      _skipClosePrompt = true;
+      Close();
+      return true;
     }
 
     public void ResetAppearance() {
@@ -935,6 +1070,8 @@ namespace QmModern {
       _poll.Tick += delegate {
         _tools.SyncAll();
         if (Engine.ActiveId == "qscript") _editor.SyncEngine();
+        HandlePendingRecorder(); // 兜底消费后台录制线程发布的结果，避免 Raise 与停止竞态时丢失
+        if (Config.LastSaveOk && _configFailNotified) _configFailNotified = false;
       };
       _poll.Start();
       // 启动时后台检查一次新版本（可关闭，且 24 小时内最多请求一次，失败不写节流时间，避免断网一次后一天都不再检查）

@@ -11,12 +11,6 @@ namespace QmModern {
   /// <summary>顶部悬浮状态条：有工具在运行时出现。</summary>
   public class HudWindow : Window {
     Ellipse _dot; TextBlock _txt; Border _pill; DispatcherTimer _tm; string _curId;
-    static readonly SolidColorBrush PillBg = Frozen(Color.FromArgb(0xF2, 0x0B, 0x12, 0x20));
-    static readonly SolidColorBrush PillBorder = Frozen(Color.FromArgb(0xFF, 0xE7, 0xB7, 0x5C));
-    static readonly SolidColorBrush White = Frozen(Color.FromRgb(0xF5, 0xF0, 0xE6));
-    static readonly SolidColorBrush Dim = Frozen(Color.FromRgb(0x8C, 0x9A, 0xB2));
-
-    static SolidColorBrush Frozen(Color c) { SolidColorBrush b = new SolidColorBrush(c); b.Freeze(); return b; }
 
     public HudWindow() {
       WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent;
@@ -24,7 +18,7 @@ namespace QmModern {
       SizeToContent = SizeToContent.WidthAndHeight; Focusable = false;
 
       _dot = new Ellipse(); _dot.Width = 8; _dot.Height = 8; _dot.VerticalAlignment = VerticalAlignment.Center;
-      _txt = new TextBlock(); _txt.FontSize = 12; _txt.Foreground = White; _txt.FontWeight = FontWeights.SemiBold;
+      _txt = new TextBlock(); _txt.FontSize = 12; _txt.Foreground = Theme.Text1; _txt.FontWeight = FontWeights.SemiBold;
       _txt.VerticalAlignment = VerticalAlignment.Center; _txt.Margin = new Thickness(10, 0, 16, 0);
       _txt.FontFamily = new FontFamily(Ui.NumFont);
 
@@ -33,7 +27,7 @@ namespace QmModern {
       stop.Style = (Style)Application.Current.FindResource("Btn");
       stop.FontSize = 11; stop.Padding = new Thickness(10, 4, 10, 5);
       stop.Background = Brushes.Transparent;
-      stop.Foreground = White; stop.BorderBrush = Dim;
+      stop.Foreground = Theme.Text1; stop.BorderBrush = Theme.Border2;
       stop.Click += delegate { Engine.StopAll(); };
 
       StackPanel row = new StackPanel(); row.Orientation = Orientation.Horizontal;
@@ -41,7 +35,7 @@ namespace QmModern {
 
       _pill = new Border();
       _pill.CornerRadius = new CornerRadius(16);
-      _pill.Background = PillBg; _pill.BorderBrush = PillBorder; _pill.BorderThickness = new Thickness(1);
+      _pill.Background = Theme.Bg1; _pill.BorderBrush = Theme.Accent; _pill.BorderThickness = new Thickness(1);
       _pill.Padding = new Thickness(15, 7, 7, 7);
       _pill.Child = row;
       Content = _pill;
@@ -60,12 +54,17 @@ namespace QmModern {
       Top = wa.Top + 14;
     }
 
+    Color HudAccent(string id) {
+      // 高对比度模式：使用系统前景色描边/圆点，不显示装饰性彩色
+      return Theme.IsHighContrast ? Theme.Emphasis.Color : Tools.AccentOf(id);
+    }
+
     /// <summary>离屏截图用：仅排版内容，不显示窗口。</summary>
     public FrameworkElement ComposeForShot() {
       string id = Engine.ActiveId;
       if (id != null) {
         _txt.Text = "天工 / " + Engine.ShortText;
-        Color ac = Tools.AccentOf(id);
+        Color ac = HudAccent(id);
         _dot.Fill = new SolidColorBrush(ac);
         _pill.BorderBrush = new SolidColorBrush(ac);
       }
@@ -82,7 +81,7 @@ namespace QmModern {
       if (!IsVisible) { Show(); Reposition(); }
       _curId = id;
       _txt.Text = "天工 / " + Engine.ShortText;
-      Color ac = Tools.AccentOf(id);
+      Color ac = HudAccent(id);
       _dot.Fill = new SolidColorBrush(ac);
       _pill.BorderBrush = new SolidColorBrush(ac);
       // 宽度变化时保持居中
@@ -104,28 +103,30 @@ namespace QmModern {
 
       Border card = new Border();
       card.CornerRadius = new CornerRadius(16);
-      card.Background = new SolidColorBrush(Color.FromArgb(0xFA, 0x0C, 0x14, 0x22));
-      card.BorderBrush = new SolidColorBrush(accent);
+      card.Background = Theme.Bg1;
+      card.BorderBrush = Theme.IsHighContrast ? Theme.Emphasis : new SolidColorBrush(accent);
       card.BorderThickness = new Thickness(1);
       card.Padding = new Thickness(26, 22, 26, 18);
 
       StackPanel sp = new StackPanel();
       StackPanel head = new StackPanel(); head.Orientation = Orientation.Horizontal;
       Border tile = Ui.Tile("timer", accent, 40, 19);
-      TextBlock t = Ui.Serif(title, 20, new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6)), true);
+      TextBlock t = Ui.Serif(title, 20, Theme.Text1, true);
       t.Margin = new Thickness(14, 0, 0, 0); t.VerticalAlignment = VerticalAlignment.Center; t.TextTrimming = TextTrimming.None;
       head.Children.Add(tile); head.Children.Add(t);
-      TextBlock m = Ui.Text(msg, 13, new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4)));
+      TextBlock m = Ui.Text(msg, 13, Theme.Text2);
       m.TextWrapping = TextWrapping.Wrap; m.TextTrimming = TextTrimming.None; m.LineHeight = 22; m.Margin = new Thickness(0, 16, 0, 18);
 
       Grid foot = new Grid();
       foot.ColumnDefinitions.Add(new ColumnDefinition()); foot.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-      _cd = Ui.Mono("", 11.5, new SolidColorBrush(Color.FromRgb(0x8C, 0x9A, 0xB2)), false);
+      _cd = Ui.Mono("", 11.5, Theme.Text3, false);
       _cd.VerticalAlignment = VerticalAlignment.Center;
       Button ok = new Button();
       ok.Content = "知道了";
       ok.Style = (Style)Application.Current.FindResource("Btn");
-      ok.Background = new SolidColorBrush(accent); ok.Foreground = new SolidColorBrush(Color.FromRgb(0x16, 0x11, 0x09)); ok.BorderBrush = new SolidColorBrush(accent);
+      Color btnBg = Theme.IsHighContrast ? Theme.Accent.Color : accent;
+      Color btnFg = Theme.IsHighContrast ? Theme.AccentText.Color : Theme.ChooseAccentText(accent);
+      ok.Background = new SolidColorBrush(btnBg); ok.Foreground = new SolidColorBrush(btnFg); ok.BorderBrush = new SolidColorBrush(btnBg);
       ok.Padding = new Thickness(22, 8, 22, 9);
       ok.Click += delegate { Close(); };
       Ui.Place(foot, _cd, 0, 0); Ui.Place(foot, ok, 1, 0);

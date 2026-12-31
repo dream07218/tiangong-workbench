@@ -14,11 +14,12 @@ namespace QmModern {
   /// </summary>
   public static class Theme {
     public static bool IsDark = true;
+    public static bool IsHighContrast = false;
 
     public static SolidColorBrush Bg0, SideBg, Bg1, Bg2, Bg3;
     public static SolidColorBrush Border1, Border2;
     public static SolidColorBrush Text1, Text2, Text3;
-    public static SolidColorBrush Accent, AccentHover, AccentSoft, AccentText;
+    public static SolidColorBrush Accent, AccentHover, AccentSoft, AccentText, Emphasis;
     public static SolidColorBrush Success, Danger, Warn;
     public static SolidColorBrush Hover, ScrollThumb, RowHover, KeyBg;
     public static SolidColorBrush TitleBg, TitleFg, TitleDim;
@@ -61,6 +62,43 @@ namespace QmModern {
     public static Color Mix(Color a, Color b, double t) {
       if (t < 0) t = 0; if (t > 1) t = 1;
       return Color.FromRgb((byte)Math.Round(a.R + (b.R - a.R) * t), (byte)Math.Round(a.G + (b.G - a.G) * t), (byte)Math.Round(a.B + (b.B - a.B) * t));
+    }
+
+    /// <summary>WCAG 2.x 相对亮度（sRGB）。</summary>
+    public static double RelativeLuminance(Color c) {
+      double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+      r = r <= 0.03928 ? r / 12.92 : Math.Pow((r + 0.055) / 1.055, 2.4);
+      g = g <= 0.03928 ? g / 12.92 : Math.Pow((g + 0.055) / 1.055, 2.4);
+      b = b <= 0.03928 ? b / 12.92 : Math.Pow((b + 0.055) / 1.055, 2.4);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    /// <summary>WCAG 2.x 对比度（1.0–21.0）。</summary>
+    public static double ContrastRatio(Color a, Color b) {
+      double la = RelativeLuminance(a), lb = RelativeLuminance(b);
+      double hi = Math.Max(la, lb), lo = Math.Min(la, lb);
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    /// <summary>为强调色背景选择可读前景色：优先品牌深/浅文字，达不到 4.5:1 时回退纯黑/纯白中对比度更高者（任意底色至少 4.58:1）。</summary>
+    public static Color ChooseAccentText(Color bg) {
+      Color dark = Hex("#17130E"), light = Hex("#FFFBF5");
+      double cd = ContrastRatio(bg, dark), cl = ContrastRatio(bg, light);
+      if (cd >= 4.5 && cd >= cl) return dark;
+      if (cl >= 4.5 && cl > cd) return light;
+      return ContrastRatio(bg, Colors.Black) >= ContrastRatio(bg, Colors.White) ? Colors.Black : Colors.White;
+    }
+
+    /// <summary>把强调色用作普通背景上的文字/图标时，若对比度 < 4.6:1 则逐步向黑白混合直到达标，保证可读。</summary>
+    public static Color AccessibleForeground(Color color, Color bg, bool dark) {
+      if (ContrastRatio(color, bg) >= 4.6) return color;
+      Color target = dark ? Colors.White : Colors.Black;
+      Color best = color;
+      for (int i = 1; i <= 20; i++) {
+        best = Mix(color, target, i / 20.0);
+        if (ContrastRatio(best, bg) >= 4.6) return best;
+      }
+      return ContrastRatio(bg, Colors.Black) >= ContrastRatio(bg, Colors.White) ? Colors.Black : Colors.White;
     }
 
     /// <summary>按当前 Config.Pattern 重绘底纹（dots 星砂 / grid 经纬 / lines 流光 / none 无）。</summary>
@@ -112,7 +150,7 @@ namespace QmModern {
       Bg0 = Brush(); SideBg = Brush(); Bg1 = Brush(); Bg2 = Brush(); Bg3 = Brush();
       Border1 = Brush(); Border2 = Brush();
       Text1 = Brush(); Text2 = Brush(); Text3 = Brush();
-      Accent = Brush(); AccentHover = Brush(); AccentSoft = Brush(); AccentText = Brush();
+      Accent = Brush(); AccentHover = Brush(); AccentSoft = Brush(); AccentText = Brush(); Emphasis = Brush();
       Success = Brush(); Danger = Brush(); Warn = Brush();
       Hover = Brush(); ScrollThumb = Brush(); RowHover = Brush(); KeyBg = Brush();
       TitleBg = Brush(); TitleFg = Brush(); TitleDim = Brush();
@@ -155,6 +193,10 @@ namespace QmModern {
         <ControlTemplate.Triggers>
           <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Opacity' Value='0.90'/></Trigger>
           <Trigger Property='IsPressed' Value='True'><Setter TargetName='bd' Property='Opacity' Value='0.72'/></Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'>
+            <Setter TargetName='bd' Property='BorderBrush' Value='{DynamicResource Accent}'/>
+            <Setter TargetName='bd' Property='BorderThickness' Value='2'/>
+          </Trigger>
           <Trigger Property='IsEnabled' Value='False'><Setter TargetName='bd' Property='Opacity' Value='0.32'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
@@ -171,12 +213,13 @@ namespace QmModern {
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='Button'>
-        <Border x:Name='bd' Background='{TemplateBinding Background}' CornerRadius='6' Margin='2,0'>
+        <Border x:Name='bd' Background='{TemplateBinding Background}' BorderBrush='Transparent' BorderThickness='1' CornerRadius='6' Margin='2,0'>
           <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
         </Border>
         <ControlTemplate.Triggers>
           <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Background' Value='{DynamicResource Hover}'/></Trigger>
           <Trigger Property='IsPressed' Value='True'><Setter TargetName='bd' Property='Background' Value='{DynamicResource AccentSoft}'/></Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
@@ -185,12 +228,19 @@ namespace QmModern {
   <Style x:Key='WinBtnClose' TargetType='Button' BasedOn='{StaticResource WinBtn}'>
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='Button'>
-        <Border x:Name='bd' Background='{TemplateBinding Background}' CornerRadius='6' Margin='2,0'>
+        <Border x:Name='bd' Background='{TemplateBinding Background}' BorderBrush='Transparent' BorderThickness='1' CornerRadius='6' Margin='2,0'>
           <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
         </Border>
         <ControlTemplate.Triggers>
-          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Background' Value='#C84552'/></Trigger>
-          <Trigger Property='IsPressed' Value='True'><Setter TargetName='bd' Property='Background' Value='#A63541'/></Trigger>
+          <Trigger Property='IsMouseOver' Value='True'>
+            <Setter TargetName='bd' Property='Background' Value='{DynamicResource Accent}'/>
+            <Setter Property='Foreground' Value='{DynamicResource AccentText}'/>
+          </Trigger>
+          <Trigger Property='IsPressed' Value='True'>
+            <Setter TargetName='bd' Property='Background' Value='{DynamicResource AccentHover}'/>
+            <Setter Property='Foreground' Value='{DynamicResource AccentText}'/>
+          </Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
@@ -218,6 +268,10 @@ namespace QmModern {
             <Setter TargetName='ind' Property='Background' Value='{DynamicResource Accent}'/>
             <Setter Property='Foreground' Value='{DynamicResource Text1}'/>
           </Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'>
+            <Setter TargetName='bd' Property='BorderBrush' Value='{DynamicResource Accent}'/>
+            <Setter TargetName='bd' Property='BorderThickness' Value='2'/>
+          </Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
@@ -229,6 +283,7 @@ namespace QmModern {
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='ToggleButton'>
         <Grid Width='44' Height='24' Background='Transparent'>
+          <Border x:Name='ring' CornerRadius='14' BorderBrush='Transparent' BorderThickness='2' Margin='-3' IsHitTestVisible='False'/>
           <Border x:Name='trk' CornerRadius='12' Background='{DynamicResource Bg3}' BorderBrush='{DynamicResource Border2}' BorderThickness='1'/>
           <Border x:Name='knb' Width='16' Height='16' CornerRadius='8' Background='{DynamicResource Text3}' HorizontalAlignment='Left' VerticalAlignment='Center' Margin='4,0,0,0'/>
         </Grid>
@@ -241,6 +296,7 @@ namespace QmModern {
             <Setter TargetName='knb' Property='HorizontalAlignment' Value='Right'/>
             <Setter TargetName='knb' Property='Margin' Value='0,0,4,0'/>
           </Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='ring' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
           <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.4'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
@@ -254,9 +310,12 @@ namespace QmModern {
     <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'><Setter.Value>
       <ControlTemplate TargetType='RadioButton'>
-        <Border x:Name='bd' CornerRadius='8' Background='{DynamicResource Bg2}' BorderBrush='{DynamicResource Border1}' BorderThickness='1' Padding='12,5' Margin='0,0,7,6'>
-          <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
-        </Border>
+        <Grid Margin='0,0,7,6' Background='Transparent'>
+          <Border x:Name='ring' CornerRadius='10' BorderBrush='Transparent' BorderThickness='2' Margin='-3' IsHitTestVisible='False'/>
+          <Border x:Name='bd' CornerRadius='8' Background='{DynamicResource Bg2}' BorderBrush='{DynamicResource Border1}' BorderThickness='1' Padding='12,5'>
+            <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
+          </Border>
+        </Grid>
         <ControlTemplate.Triggers>
           <Trigger Property='IsMouseOver' Value='True'>
             <Setter TargetName='bd' Property='Background' Value='{DynamicResource Bg3}'/>
@@ -268,6 +327,7 @@ namespace QmModern {
             <Setter Property='Foreground' Value='{DynamicResource AccentText}'/>
             <Setter Property='FontWeight' Value='SemiBold'/>
           </Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='ring' Property='BorderBrush' Value='{DynamicResource Emphasis}'/></Trigger>
           <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.4'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
@@ -311,7 +371,11 @@ namespace QmModern {
               </Thumb>
             </Track.Thumb>
           </Track>
+          <Border x:Name='focusRing' CornerRadius='6' BorderBrush='Transparent' BorderThickness='2' Margin='-3,2' IsHitTestVisible='False'/>
         </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='focusRing' Property='BorderBrush' Value='{DynamicResource Emphasis}'/></Trigger>
+        </ControlTemplate.Triggers>
       </ControlTemplate>
     </Setter.Value></Setter>
   </Style>
@@ -382,9 +446,9 @@ namespace QmModern {
 
   <!-- 提示气泡 -->
   <Style TargetType='ToolTip'>
-    <Setter Property='Background' Value='#0C1422'/>
-    <Setter Property='Foreground' Value='#F5F0E6'/>
-    <Setter Property='BorderBrush' Value='#E7B75C'/>
+    <Setter Property='Background' Value='{DynamicResource Bg1}'/>
+    <Setter Property='Foreground' Value='{DynamicResource Text1}'/>
+    <Setter Property='BorderBrush' Value='{DynamicResource Border2}'/>
     <Setter Property='BorderThickness' Value='1'/>
     <Setter Property='FontFamily' Value='Microsoft YaHei UI'/>
     <Setter Property='FontSize' Value='11.5'/>
@@ -407,16 +471,16 @@ namespace QmModern {
       IsDark = dark;
       bool highContrast = false;
       try { highContrast = SystemParameters.HighContrast; } catch { }
-      // 强调色：默认流金随深浅色适配；界面定制里选了自定义色则原样使用，并按亮度自动选深/浅文字
-      Color accentColor = dark ? Hex("#E7B75C") : Hex("#B07A2C");
-      Color accentHoverColor = dark ? Hex("#F7CE7E") : Hex("#94641E");
-      Color accentTextColor = dark ? Hex("#18120A") : Hex("#FFFBF2");
+      IsHighContrast = highContrast;
+      // 强调色：默认流金随深浅色适配（浅色金棕按 WCAG ≥4.5:1 校准）；自定义色按 WCAG 自动选可读按钮文字色
+      Color accentColor = dark ? Hex("#E7B75C") : Hex("#82531A");
+      Color accentHoverColor = dark ? Hex("#F7CE7E") : Hex("#6B4415");
+      Color accentTextColor = ChooseAccentText(accentColor);
       Color custom;
       if (!string.IsNullOrEmpty(Config.AccentHex) && TryParseHex(Config.AccentHex, out custom)) {
         accentColor = Color.FromRgb(custom.R, custom.G, custom.B);
         accentHoverColor = dark ? Mix(accentColor, Colors.White, 0.22) : Mix(accentColor, Colors.Black, 0.18);
-        double lum = (0.299 * accentColor.R + 0.587 * accentColor.G + 0.114 * accentColor.B) / 255.0;
-        accentTextColor = lum > 0.60 ? Hex("#17130E") : Hex("#FFFBF5");
+        accentTextColor = ChooseAccentText(accentColor);
       }
       if (highContrast) {
         // 系统高对比度模式：放弃装饰性配色，改用系统窗口/高亮颜色，并关闭辉光与底纹
@@ -431,37 +495,42 @@ namespace QmModern {
         Text1.Color = hcFg; Text2.Color = hcFg; Text3.Color = hcGray;
         AccentSoft.Color = hcBg;
         Success.Color = hcFg; Danger.Color = hcFg; Warn.Color = hcFg;
-        Hover.Color = hcHi; ScrollThumb.Color = hcFg; RowHover.Color = hcHi; KeyBg.Color = hcBg;
+        // HC 下悬停不能用不透明 Highlight 铺底（会把 WindowText 字压成同色低对比），改为半透明前景色叠加
+        Hover.Color = Color.FromArgb(0x30, hcFg.R, hcFg.G, hcFg.B);
+        RowHover.Color = Color.FromArgb(0x24, hcFg.R, hcFg.G, hcFg.B);
+        ScrollThumb.Color = hcFg; KeyBg.Color = hcBg;
         TitleBg.Color = hcCtrl; TitleFg.Color = hcCtrlFg; TitleDim.Color = hcCtrlFg;
         _gridDot.Color = Colors.Transparent;
       } else if (dark) {
         Bg0.Color = Hex("#080D16"); SideBg.Color = Hex("#0B121E");
         Bg1.Color = Hex("#101927"); Bg2.Color = Hex("#162235"); Bg3.Color = Hex("#1E2E47");
         Border1.Color = Hex("#1E2C42"); Border2.Color = Hex("#304866");
-        Text1.Color = Hex("#F5F0E6"); Text2.Color = Hex("#A8B4C6"); Text3.Color = Hex("#70809A");
+        Text1.Color = Hex("#F5F0E6"); Text2.Color = Hex("#A8B4C6"); Text3.Color = Hex("#8C9BB3");
         AccentSoft.Color = Color.FromArgb(0x28, accentColor.R, accentColor.G, accentColor.B);
         Success.Color = Hex("#4ED6A3"); Danger.Color = Hex("#F06A73"); Warn.Color = Hex("#F0AE55");
         Hover.Color = Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF);
         ScrollThumb.Color = Color.FromArgb(0x55, 0xA8, 0xB4, 0xC6);
         RowHover.Color = Color.FromArgb(0x0C, 0xFF, 0xFF, 0xFF);
         KeyBg.Color = Hex("#18263C");
-        TitleBg.Color = Hex("#050A12"); TitleFg.Color = Hex("#F5F0E6"); TitleDim.Color = Hex("#8C9AB2");
+        TitleBg.Color = Hex("#050A12"); TitleFg.Color = Hex("#F5F0E6"); TitleDim.Color = Hex("#8C9BB3");
         _gridDot.Color = Color.FromArgb(0x1F, 0xE7, 0xB7, 0x5C);
       } else {
         Bg0.Color = Hex("#F1EFE8"); SideBg.Color = Hex("#E8E5DC");
         Bg1.Color = Hex("#FBFAF5"); Bg2.Color = Hex("#F1EEE4"); Bg3.Color = Hex("#E2DDD0");
         Border1.Color = Hex("#DAD4C6"); Border2.Color = Hex("#BEB6A4");
-        Text1.Color = Hex("#131B27"); Text2.Color = Hex("#485465"); Text3.Color = Hex("#7A8595");
+        Text1.Color = Hex("#131B27"); Text2.Color = Hex("#485465"); Text3.Color = Hex("#556172");
         AccentSoft.Color = Color.FromArgb(0x26, accentColor.R, accentColor.G, accentColor.B);
-        Success.Color = Hex("#1D8A66"); Danger.Color = Hex("#C33E4A"); Warn.Color = Hex("#A66A18");
+        Success.Color = Hex("#0F6E4E"); Danger.Color = Hex("#AC2E3C"); Warn.Color = Hex("#7E4F10");
         Hover.Color = Color.FromArgb(0x10, 0x13, 0x1B, 0x27);
         ScrollThumb.Color = Color.FromArgb(0x48, 0x13, 0x1B, 0x27);
         RowHover.Color = Color.FromArgb(0x0A, 0x13, 0x1B, 0x27);
         KeyBg.Color = Hex("#E8E3D7");
-        TitleBg.Color = Hex("#F8F5EE"); TitleFg.Color = Hex("#131B27"); TitleDim.Color = Hex("#6C7687");
+        TitleBg.Color = Hex("#F8F5EE"); TitleFg.Color = Hex("#131B27"); TitleDim.Color = Hex("#556172");
         _gridDot.Color = Color.FromArgb(0x20, 0x9B, 0x74, 0x34);
       }
       Accent.Color = accentColor; AccentHover.Color = accentHoverColor; AccentText.Color = accentTextColor;
+      // 强调色用作文字/图标时：非高对比模式下自动加深/提亮到 ≥4.6:1；高对比模式直接使用系统前景色
+      Emphasis.Color = highContrast ? Text1.Color : AccessibleForeground(accentColor, Bg1.Color, dark);
       UpdateGradient((LinearGradientBrush)AccentGrad, accentColor, dark);
       UpdateGradient((LinearGradientBrush)LogoGrad, accentColor, dark);
       if (highContrast) {
@@ -476,9 +545,9 @@ namespace QmModern {
 
       ResourceDictionary r = Application.Current.Resources;
       SolidColorBrush[] all = new SolidColorBrush[] { Bg0, SideBg, Bg1, Bg2, Bg3, Border1, Border2, Text1, Text2, Text3,
-        Accent, AccentHover, AccentSoft, AccentText, Success, Danger, Warn, Hover, ScrollThumb, RowHover, KeyBg, TitleBg, TitleFg, TitleDim };
+        Accent, AccentHover, AccentSoft, AccentText, Emphasis, Success, Danger, Warn, Hover, ScrollThumb, RowHover, KeyBg, TitleBg, TitleFg, TitleDim };
       string[] names = new string[] { "Bg0", "SideBg", "Bg1", "Bg2", "Bg3", "Border1", "Border2", "Text1", "Text2", "Text3",
-        "Accent", "AccentHover", "AccentSoft", "AccentText", "Success", "Danger", "Warn", "Hover", "ScrollThumb", "RowHover", "KeyBg", "TitleBg", "TitleFg", "TitleDim" };
+        "Accent", "AccentHover", "AccentSoft", "AccentText", "Emphasis", "Success", "Danger", "Warn", "Hover", "ScrollThumb", "RowHover", "KeyBg", "TitleBg", "TitleFg", "TitleDim" };
       for (int i = 0; i < all.Length; i++) r[names[i]] = new SolidColorBrush(all[i].Color);
     }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -25,7 +26,7 @@ namespace QmModern {
       new AccentPreset("霜银", "#A7B0BF", "#A7B0BF")
     };
     const string DefaultHexDark = "#E7B75C";
-    const string DefaultHexLight = "#B07A2C";
+    const string DefaultHexLight = "#82531A"; // WCAG 对比度调整后的默认浅色强调色（白字/浅底文本均 ≥4.5:1）
 
     MainWindow _win;
     Grid _root;
@@ -77,6 +78,15 @@ namespace QmModern {
         AccentPreset captured = p;
         Border b = BuildPreset(p);
         b.MouseLeftButtonDown += delegate { if (_sync) return; _win.SetAccent(captured.Hex); };
+        // 键盘/无障碍：预设色卡可 Tab 聚焦，Enter/Space 应用，读屏可读名称
+        b.Focusable = true;
+        KeyboardNavigation.SetIsTabStop(b, true);
+        AutomationProperties.SetName(b, "强调色预设：" + p.Name);
+        b.KeyDown += delegate (object s, KeyEventArgs e) {
+          if (e.Key == Key.Enter || e.Key == Key.Space) { if (!_sync) _win.SetAccent(captured.Hex); e.Handled = true; }
+        };
+        b.GotKeyboardFocus += delegate { b.BorderBrush = Theme.Emphasis; b.BorderThickness = new Thickness(2); };
+        b.LostKeyboardFocus += delegate { SyncFromState(); };
         _presetBorders.Add(b);
         presetWrap.Children.Add(b);
       }
@@ -127,7 +137,7 @@ namespace QmModern {
       sh.ColumnDefinitions.Add(new ColumnDefinition());
       sh.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       TextBlock slb = Ui.Text("导航栏宽度", 11.5, Theme.Text2); slb.TextTrimming = TextTrimming.None;
-      _sideVal = Ui.Mono(Config.SideWidth + " px", 11.5, Theme.Accent, true); _sideVal.TextTrimming = TextTrimming.None;
+      _sideVal = Ui.Mono(Config.SideWidth + " px", 11.5, Theme.Emphasis, true); _sideVal.TextTrimming = TextTrimming.None;
       Ui.Place(sh, slb, 0, 0); Ui.Place(sh, _sideVal, 1, 0);
       c2.Children.Add(sh);
       _sideSlider = new Slider();
@@ -272,7 +282,10 @@ namespace QmModern {
       }
       _hexMsg.Foreground = Theme.Text3;
       _win.SetAccent(norm);
-      _hexMsg.Text = "已应用自定义强调色 " + norm + "。";
+      double cr = Theme.ContrastRatio(Theme.Hex(norm), Theme.Bg1.Color);
+      _hexMsg.Text = cr < 4.5
+        ? "已应用自定义强调色 " + norm + "；该色在当前背景上对比度偏低，强调文字与按钮文字已自动校正到 ≥4.5:1。"
+        : "已应用自定义强调色 " + norm + "（对比度 " + cr.ToString("0.0") + ":1）。";
     }
 
     void PickFromScreen() {
@@ -308,8 +321,9 @@ namespace QmModern {
       for (int i = 0; i < _presetBorders.Count; i++) {
         Border b = _presetBorders[i];
         bool sel = string.Equals((string)b.Tag, Config.AccentHex ?? "", StringComparison.OrdinalIgnoreCase);
-        b.BorderBrush = sel ? Theme.Accent : Theme.Border1;
-        b.BorderThickness = new Thickness(sel ? 2 : 1);
+        bool focus = b.IsKeyboardFocused;
+        b.BorderBrush = focus ? Theme.Accent : (sel ? Theme.Accent : Theme.Border1);
+        b.BorderThickness = new Thickness(sel || focus ? 2 : 1);
         b.Background = sel ? Theme.AccentSoft : Theme.Bg2;
       }
       _sync = false;
@@ -399,7 +413,7 @@ namespace QmModern {
 
       StackPanel main = new StackPanel();
       main.Margin = new Thickness(10, 9, 8, 6);
-      TextBlock kicker = Ui.Mono("NATIVE TOOLS  ·  原生工具", 6.8, Theme.Accent, true); kicker.TextTrimming = TextTrimming.None;
+      TextBlock kicker = Ui.Mono("NATIVE TOOLS  ·  原生工具", 6.8, Theme.Emphasis, true); kicker.TextTrimming = TextTrimming.None;
       TextBlock title = Ui.Serif("工具中心", 19, Theme.Text1, true); title.Margin = new Thickness(0, 2, 0, 0); title.TextTrimming = TextTrimming.None;
       TextBlock sub = Ui.Text(Tools.All.Length + " 个原生工具 · 点一下开关即用", 7.8, Theme.Text2); sub.Margin = new Thickness(0, 2, 0, 7); sub.TextTrimming = TextTrimming.None;
       main.Children.Add(kicker); main.Children.Add(title); main.Children.Add(sub);
@@ -407,6 +421,9 @@ namespace QmModern {
       StackPanel btns = new StackPanel(); btns.Orientation = Orientation.Horizontal; btns.Margin = new Thickness(0, 0, 0, 8);
       Button primary = Ui.PrimaryBtn("开始连点", null); primary.FontSize = 8.5; primary.Padding = new Thickness(8, 3, 8, 3); primary.FontFamily = new FontFamily(Ui.UiFont);
       Button subtle = Ui.SubtleBtn("脚本库", null); subtle.FontSize = 8.5; subtle.Padding = new Thickness(8, 3, 8, 3); subtle.Margin = new Thickness(5, 0, 0, 0); subtle.FontFamily = new FontFamily(Ui.UiFont);
+      // 预览按钮只是静态演示：不参与 Tab 顺序、不可聚焦、不拦截点击
+      primary.Focusable = false; primary.IsTabStop = false; primary.IsHitTestVisible = false;
+      subtle.Focusable = false; subtle.IsTabStop = false; subtle.IsHitTestVisible = false;
       btns.Children.Add(primary); btns.Children.Add(subtle);
       main.Children.Add(btns);
 
@@ -414,7 +431,7 @@ namespace QmModern {
       Grid sr = new Grid(); sr.Margin = new Thickness(0, 0, 0, 2);
       sr.ColumnDefinitions.Add(new ColumnDefinition()); sr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       TextBlock plb = Ui.Text("点击间隔", 7.2, Theme.Text2); plb.TextTrimming = TextTrimming.None;
-      TextBlock pvb = Ui.Mono("50 ms", 7.2, Theme.Accent, true); pvb.TextTrimming = TextTrimming.None;
+      TextBlock pvb = Ui.Mono("50 ms", 7.2, Theme.Emphasis, true); pvb.TextTrimming = TextTrimming.None;
       Ui.Place(sr, plb, 0, 0); Ui.Place(sr, pvb, 1, 0);
       main.Children.Add(sr);
       Grid track = new Grid(); track.Height = 8; track.Margin = new Thickness(0, 1, 0, 0);

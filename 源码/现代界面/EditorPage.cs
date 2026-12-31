@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
@@ -34,6 +35,7 @@ namespace QmModern {
       </ToggleButton.Template>
     </ToggleButton>
     <ContentPresenter Content='{TemplateBinding SelectionBoxItem}' ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}' IsHitTestVisible='False' Margin='11,7,28,7' VerticalAlignment='Center'/>
+    <Border x:Name='focusRing' BorderBrush='Transparent' BorderThickness='1.5' CornerRadius='8' Margin='-0.5' IsHitTestVisible='False'/>
     <Popup x:Name='PART_Popup' IsOpen='{TemplateBinding IsDropDownOpen}' AllowsTransparency='True' Placement='Bottom' VerticalOffset='4' Focusable='False' PopupAnimation='Slide'>
       <Border Background='{DynamicResource Bg1}' BorderBrush='{DynamicResource Border2}' BorderThickness='1' CornerRadius='10' Padding='4' MinWidth='{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}' MaxHeight='280'>
         <ScrollViewer VerticalScrollBarVisibility='Auto'>
@@ -42,6 +44,11 @@ namespace QmModern {
       </Border>
     </Popup>
   </Grid>
+  <ControlTemplate.Triggers>
+    <Trigger Property='IsKeyboardFocusWithin' Value='True'>
+      <Setter TargetName='focusRing' Property='BorderBrush' Value='{DynamicResource Accent}'/>
+    </Trigger>
+  </ControlTemplate.Triggers>
 </ControlTemplate>";
 
     const string ItemStyle = @"
@@ -52,14 +59,16 @@ namespace QmModern {
   <Setter Property='Template'>
     <Setter.Value>
       <ControlTemplate TargetType='ComboBoxItem'>
-        <Border x:Name='bd' Background='Transparent' CornerRadius='6' Padding='9,6'>
+        <Border x:Name='bd' Background='Transparent' BorderBrush='Transparent' BorderThickness='1' CornerRadius='6' Padding='9,6'>
           <ContentPresenter/>
         </Border>
         <ControlTemplate.Triggers>
           <Trigger Property='IsHighlighted' Value='True'><Setter TargetName='bd' Property='Background' Value='{DynamicResource Hover}'/></Trigger>
+          <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='{DynamicResource Accent}'/></Trigger>
           <Trigger Property='IsSelected' Value='True'>
             <Setter TargetName='bd' Property='Background' Value='{DynamicResource AccentSoft}'/>
-            <Setter Property='Foreground' Value='{DynamicResource Accent}'/>
+            <Setter Property='Foreground' Value='{DynamicResource Emphasis}'/>
+            <Setter Property='FontWeight' Value='SemiBold'/>
           </Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>
@@ -84,6 +93,8 @@ namespace QmModern {
       cb.MaxDropDownHeight = 280;
       cb.ItemsSource = items;
       cb.SelectedIndex = selected;
+      AutomationProperties.SetName(cb, "选项");
+      AutomationProperties.SetHelpText(cb, "按 Alt+向下方向键展开，方向键选择，Enter 确认");
       if (onChange != null) cb.SelectionChanged += delegate (object s, SelectionChangedEventArgs e) { onChange(cb.SelectedIndex); };
       return cb;
     }
@@ -99,21 +110,25 @@ namespace QmModern {
     ComboBox _beginCombo, _stopCombo, _loopCombo;
     ToggleButton _enableSw;
     StackPanel _varsPanel;
-    TextBlock _dirtyText, _statusText, _varCountText, _codeHint;
+    TextBlock _dirtyText, _statusText, _varCountText, _codeHint, _hotkeyHint;
     Button _runBtn;
     ScrollViewer _leftScroll, _gutterSv;
     Grid _repeatRow;
     int _gutterLines = -1;
     string _lastResultSig = "";
+    string _hotkeyLoadNotice = "";
 
+    // 启动热键下拉排除被全局快捷键占用的 F8（启停当前工具）与 F9（全部停止），只保留 F1–F7、F10–F12
+    static readonly int[] HotVks = new int[] { 0, 112, 113, 114, 115, 116, 117, 118, 121, 122, 123 };
     static readonly string[] HotItems = BuildHotItems();
     static string[] BuildHotItems() {
-      List<string> l = new List<string>(); l.Add("无");
-      for (int i = 1; i <= 12; i++) l.Add("F" + i);
+      List<string> l = new List<string>();
+      foreach (int vk in HotVks) l.Add(vk == 0 ? "无" : "F" + (vk - 111));
       return l.ToArray();
     }
-    static int VkToIndex(int vk) { return (vk >= 112 && vk <= 123) ? vk - 111 : 0; }
-    static int IndexToVk(int idx) { return (idx >= 1 && idx <= 12) ? 111 + idx : 0; }
+    internal static bool IsAllowedHotkeyVk(int vk) { return Array.IndexOf(HotVks, vk) >= 0; }
+    static int VkToIndex(int vk) { int i = Array.IndexOf(HotVks, vk); return i >= 0 ? i : 0; }
+    static int IndexToVk(int idx) { return idx >= 0 && idx < HotVks.Length ? HotVks[idx] : 0; }
 
     public EditorPage(MainWindow win) {
       _win = win;
@@ -179,6 +194,7 @@ namespace QmModern {
 
       Button back = Ui.Small(Ui.SubtleBtn("← 脚本库", delegate { _win.EditorBack(); }), 12.5, new Thickness(12, 6, 12, 6));
       back.VerticalAlignment = VerticalAlignment.Center;
+      AutomationProperties.SetName(back, "返回脚本库");
       _dirtyText = Ui.Text("", 12, Theme.Text3);
       _dirtyText.Margin = new Thickness(12, 0, 0, 0);
       _dirtyText.VerticalAlignment = VerticalAlignment.Center;
@@ -192,11 +208,14 @@ namespace QmModern {
 
       Button del = Ui.Small(Ui.SubtleBtn("删除", delegate { DeleteScript(); }), 12.5, new Thickness(14, 6, 14, 6));
       del.Margin = new Thickness(8, 0, 0, 0); del.VerticalAlignment = VerticalAlignment.Center;
+      AutomationProperties.SetName(del, "删除脚本");
       Button save = Ui.Small(Ui.SubtleBtn("保存", delegate { Save(); }), 12.5, new Thickness(16, 6, 16, 6));
       save.Margin = new Thickness(8, 0, 0, 0); save.VerticalAlignment = VerticalAlignment.Center;
       save.ToolTip = "Ctrl + S";
+      AutomationProperties.SetName(save, "保存脚本");
       _runBtn = Ui.Small(Ui.PrimaryBtn("运行", delegate { ToggleRun(); }), 12.5, new Thickness(18, 6, 18, 6));
       _runBtn.Margin = new Thickness(8, 0, 0, 0); _runBtn.VerticalAlignment = VerticalAlignment.Center;
+      AutomationProperties.SetName(_runBtn, "运行脚本");
 
       Ui.Place(bar, back, 0, 0); Ui.Place(bar, _dirtyText, 1, 0);
       Ui.PlaceSpan(bar, _statusText, 2, 1, 0, 1);
@@ -220,6 +239,7 @@ namespace QmModern {
       _descBox = new TextBox();
       _descBox.Style = (Style)Application.Current.FindResource("Input");
       _descBox.Margin = new Thickness(0, 0, 0, 10);
+      AutomationProperties.SetName(_descBox, "脚本描述");
       _descBox.TextChanged += delegate { MarkDirty(); };
       info.Children.Add(_descBox);
 
@@ -227,14 +247,21 @@ namespace QmModern {
       hk.ColumnDefinitions.Add(new ColumnDefinition()); hk.ColumnDefinitions.Add(new ColumnDefinition());
       StackPanel c1 = new StackPanel(); c1.Margin = new Thickness(0, 0, 6, 0);
       c1.Children.Add(FieldLabel("启动热键"));
-      _beginCombo = ComboUi.Make(HotItems, 0, delegate (int i) { MarkDirty(); });
+      _beginCombo = ComboUi.Make(HotItems, 0, delegate (int i) { if (!_loading) _hotkeyLoadNotice = ""; MarkDirty(); UpdateHotkeyHint(); });
+      AutomationProperties.SetName(_beginCombo, "启动热键");
       c1.Children.Add(_beginCombo);
       StackPanel c2 = new StackPanel(); c2.Margin = new Thickness(6, 0, 0, 0);
       c2.Children.Add(FieldLabel("停止热键"));
       _stopCombo = ComboUi.Make(HotItems, 0, delegate (int i) { MarkDirty(); });
+      AutomationProperties.SetName(_stopCombo, "停止热键");
       c2.Children.Add(_stopCombo);
       Ui.Place(hk, c1, 0, 0); Ui.Place(hk, c2, 1, 0);
       info.Children.Add(hk);
+      _hotkeyHint = Ui.Text("F8（启停当前工具）与 F9（全部停止）为全局快捷键，不在脚本热键列表中。", 11, Theme.Text3);
+      _hotkeyHint.TextWrapping = TextWrapping.Wrap; _hotkeyHint.TextTrimming = TextTrimming.None; _hotkeyHint.LineHeight = 16;
+      _hotkeyHint.Margin = new Thickness(0, 6, 0, 0);
+      AutomationProperties.SetName(_hotkeyHint, "启动热键提示");
+      info.Children.Add(_hotkeyHint);
 
       Grid enRow = new Grid();
       enRow.Margin = new Thickness(0, 12, 0, 10);
@@ -246,7 +273,9 @@ namespace QmModern {
       _enableSw = new ToggleButton();
       _enableSw.Style = (Style)Application.Current.FindResource("Switch");
       _enableSw.VerticalAlignment = VerticalAlignment.Center;
-      _enableSw.Click += delegate { MarkDirty(); };
+      AutomationProperties.SetName(_enableSw, "启用启动热键");
+      AutomationProperties.SetHelpText(_enableSw, "全局生效，按下启动热键即运行本脚本");
+      _enableSw.Click += delegate { if (!_loading && _enableSw.IsChecked != true) _hotkeyLoadNotice = ""; MarkDirty(); UpdateHotkeyHint(); };
       Ui.Place(enRow, enTx, 0, 0); Ui.Place(enRow, _enableSw, 1, 0);
       info.Children.Add(enRow);
 
@@ -255,11 +284,13 @@ namespace QmModern {
       StackPanel lp1 = new StackPanel(); lp1.Margin = new Thickness(0, 0, 6, 0);
       lp1.Children.Add(FieldLabel("重复方式"));
       _loopCombo = ComboUi.Make(new string[] { "按次数执行", "一直循环" }, 0, delegate (int i) { UpdateLoopUi(); MarkDirty(); });
+      AutomationProperties.SetName(_loopCombo, "重复方式");
       lp1.Children.Add(_loopCombo);
       StackPanel lp2 = new StackPanel(); lp2.Margin = new Thickness(6, 0, 0, 0);
       TextBlock rl = FieldLabel("重复次数");
       _repeatBox = new TextBox();
       _repeatBox.Style = (Style)Application.Current.FindResource("Input");
+      AutomationProperties.SetName(_repeatBox, "重复次数");
       _repeatBox.TextChanged += delegate { MarkDirty(); };
       lp2.Children.Add(rl); lp2.Children.Add(_repeatBox);
       _repeatRow = new Grid(); _repeatRow.Children.Add(lp2);
@@ -313,7 +344,7 @@ namespace QmModern {
       chead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       chead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       chead.ColumnDefinitions.Add(new ColumnDefinition());
-      Border p1 = Ui.Pill("CODE / Q", Theme.Accent, Theme.AccentSoft);
+      Border p1 = Ui.Pill("CODE / Q", Theme.Emphasis, Theme.AccentSoft);
       TextBlock seg = Ui.Mono("[Script]", 11, Theme.Text3, false);
       seg.Margin = new Thickness(10, 0, 0, 0); seg.VerticalAlignment = VerticalAlignment.Center; seg.TextTrimming = TextTrimming.None;
       _codeHint = Ui.Mono("Ctrl+S 保存 · Tab 缩进", 10.5, Theme.Text3, false);
@@ -339,6 +370,7 @@ namespace QmModern {
 
       _code = new TextBox();
       _code.AcceptsReturn = true; _code.AcceptsTab = true;
+      AutomationProperties.SetName(_code, "Q 语言脚本代码");
       _code.FontFamily = new FontFamily(Ui.NumFont); _code.FontSize = 13;
       _code.Background = Brushes.Transparent; _code.BorderThickness = new Thickness(0);
       _code.Foreground = Theme.Text1; _code.CaretBrush = Theme.Text1;
@@ -390,9 +422,21 @@ namespace QmModern {
 
     #region 加载 / 保存
     public void Load(ScriptItem item) {
-      _path = item.FilePath; _name = item.Name;
-      _doc = QScriptDoc.Load(_path);
-      while (_doc.CodeLines.Count > 0 && _doc.CodeLines[_doc.CodeLines.Count - 1].Trim().Length == 0) _doc.CodeLines.RemoveAt(_doc.CodeLines.Count - 1);
+      // 先完整解析再替换当前文档：解析失败时保持原 _path/_doc 不变，避免覆盖错文件
+      QScriptDoc doc = QScriptDoc.Load(item.FilePath);
+      while (doc.CodeLines.Count > 0 && doc.CodeLines[doc.CodeLines.Count - 1].Trim().Length == 0) doc.CodeLines.RemoveAt(doc.CodeLines.Count - 1);
+      _path = item.FilePath; _name = item.Name; _doc = doc;
+
+      // F8/F9 已被全局快捷键占用：旧脚本若仍配置为 F8/F9，下拉框无法显示，统一置为「无」并保留提示要求重选
+      _hotkeyLoadNotice = "";
+      bool badBegin = _doc.BeginHotkey != 0 && !IsAllowedHotkeyVk(_doc.BeginHotkey);
+      bool badStop = _doc.StopHotkey != 0 && !IsAllowedHotkeyVk(_doc.StopHotkey);
+      if (badBegin || badStop) {
+        List<string> bad = new List<string>();
+        if (badBegin) bad.Add("启动热键 " + QScriptDoc.VkToName(_doc.BeginHotkey));
+        if (badStop) bad.Add("停止热键 " + QScriptDoc.VkToName(_doc.StopHotkey));
+        _hotkeyLoadNotice = "原" + string.Join("、", bad.ToArray()) + " 已被全局快捷键占用（F8 启停当前工具、F9 全部停止），已置为「无」，请重新选择。";
+      }
 
       _loading = true;
       _descBox.Text = _doc.Description;
@@ -407,12 +451,42 @@ namespace QmModern {
       UpdateGutter();
       UpdateLoopUi();
       BuildVars();
-      _dirty = false; UpdateDirtyUi();
+      UpdateHotkeyHint();
+      _dirty = _hotkeyLoadNotice.Length > 0; UpdateDirtyUi();
       _lastResultSig = "";
       SetStatus("就绪 · 停止热键 " + StopKeyName(), Theme.Text2);
       UpdateRunButton();
       _code.CaretIndex = 0;
       _leftScroll.ScrollToTop();
+    }
+
+    void UpdateHotkeyHint() {
+      if (_hotkeyHint == null) return;
+      if (_hotkeyLoadNotice.Length > 0) {
+        _hotkeyHint.Text = _hotkeyLoadNotice;
+        _hotkeyHint.Foreground = Theme.Warn;
+        return;
+      }
+      bool enabled = _enableSw != null && _enableSw.IsChecked == true;
+      int vk = _beginCombo == null ? 0 : IndexToVk(_beginCombo.SelectedIndex);
+      if (!enabled) {
+        _hotkeyHint.Text = "F8（启停当前工具）与 F9（全部停止）为全局快捷键，不在脚本热键列表中。启用启动热键并选择功能键后，将在此即时校验是否冲突。";
+        _hotkeyHint.Foreground = Theme.Text3;
+        return;
+      }
+      if (vk == 0) {
+        _hotkeyHint.Text = "已启用启动热键，但尚未选择功能键；请选择 F1–F7 或 F10–F12，否则保存/注册时会被拒绝。";
+        _hotkeyHint.Foreground = Theme.Warn;
+        return;
+      }
+      string conflict = _win == null ? "" : _win.ScriptHotkeyConflict(_path, vk);
+      if (!string.IsNullOrEmpty(conflict)) {
+        _hotkeyHint.Text = "启动热键冲突：" + conflict + "。请换一个功能键，或先关闭冲突脚本的启动热键。";
+        _hotkeyHint.Foreground = Theme.Warn;
+      } else {
+        _hotkeyHint.Text = "启动热键 " + QScriptDoc.VkToName(vk) + " 可用（F8/F9 为全局保留键，已从列表排除）。";
+        _hotkeyHint.Foreground = Theme.Success;
+      }
     }
 
     string StopKeyName() {
@@ -454,8 +528,31 @@ namespace QmModern {
         _doc.ApplyPropsToHeader();
         _doc.Save();
         _dirty = false; UpdateDirtyUi();
+        // 重建参数面板前记录左栏滚动位置与正在编辑的参数框光标/选区，重建后恢复，避免保存时跳动或丢焦点
+        double leftOffset = _leftScroll == null ? 0 : _leftScroll.VerticalOffset;
+        string focusVar = null; int fSelStart = 0, fSelLen = 0;
+        FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
+        if (fe != null && _varsPanel != null && IsDescendantOf(fe, _varsPanel)) {
+          focusVar = fe.Tag as string;
+          TextBox ftb = fe as TextBox;
+          if (ftb != null) { fSelStart = ftb.SelectionStart; fSelLen = ftb.SelectionLength; }
+        }
         _doc.ReparseVars();
         BuildVars();
+        if (_leftScroll != null) _leftScroll.ScrollToVerticalOffset(leftOffset);
+        if (focusVar != null) {
+          TextBox target = FindVarTextBox(focusVar);
+          if (target != null) {
+            int ss = Math.Min(fSelStart, target.Text.Length);
+            int sl = Math.Min(fSelLen, target.Text.Length - ss);
+            _root.Dispatcher.BeginInvoke(new Action(delegate {
+              try {
+                target.Focus();
+                target.Select(ss, sl);
+              } catch { }
+            }), DispatcherPriority.Input);
+          }
+        }
         SetStatus("已保存 " + DateTime.Now.ToString("HH:mm:ss") + " · " + StopKeyName(), Theme.Success);
         if (_win != null) _win.OnScriptSaved(_path, _name);
         return true;
@@ -463,6 +560,27 @@ namespace QmModern {
         SetStatus("保存失败：" + ex.Message, Theme.Danger);
         return false;
       }
+    }
+
+    static bool IsDescendantOf(DependencyObject node, DependencyObject ancestor) {
+      while (node != null) {
+        if (ReferenceEquals(node, ancestor)) return true;
+        node = VisualTreeHelper.GetParent(node) ?? LogicalTreeHelper.GetParent(node);
+      }
+      return false;
+    }
+
+    TextBox FindVarTextBox(string varName) {
+      if (_varsPanel == null || string.IsNullOrEmpty(varName)) return null;
+      foreach (UIElement child in _varsPanel.Children) {
+        StackPanel block = child as StackPanel;
+        if (block == null) continue;
+        foreach (UIElement c in block.Children) {
+          TextBox tb = c as TextBox;
+          if (tb != null && string.Equals(tb.Tag as string, varName, StringComparison.Ordinal)) return tb;
+        }
+      }
+      return null;
     }
 
     public bool TryLeave() {
@@ -528,6 +646,8 @@ namespace QmModern {
         if (v.Kind == "int") {
           TextBox tb = new TextBox();
           tb.Style = (Style)Application.Current.FindResource("Input");
+          tb.Tag = v.Name;
+          AutomationProperties.SetName(tb, "参数：" + v.DescOrName);
           tb.Text = v.NumText;
           tb.TextChanged += delegate {
             string t = tb.Text.Trim();
@@ -537,6 +657,8 @@ namespace QmModern {
         } else if (v.Kind == "string") {
           TextBox tb = new TextBox();
           tb.Style = (Style)Application.Current.FindResource("Input");
+          tb.Tag = v.Name;
+          AutomationProperties.SetName(tb, "参数：" + v.DescOrName);
           tb.Text = v.StrValue;
           tb.TextChanged += delegate {
             string t = tb.Text;
@@ -551,6 +673,8 @@ namespace QmModern {
             int val = v.OptionValues[i];
             ApplyVarEdit(v, delegate { v.SelectedValue = val; });
           });
+          cb.Tag = v.Name;
+          AutomationProperties.SetName(cb, "参数：" + v.DescOrName);
           block.Children.Add(cb);
         }
         _varsPanel.Children.Add(block);
@@ -565,9 +689,23 @@ namespace QmModern {
       v.CodeLineIndex = idx;
       mutate();
       _doc.WriteVarLine(v);
+      // 改写 UserVar 行不应让右侧代码编辑器光标、选区或滚动位置跳回顶部
+      int caret = _code.CaretIndex, selStart = _code.SelectionStart, selLen = _code.SelectionLength;
+      int firstLine = -1;
+      try { firstLine = _code.GetFirstVisibleLineIndex(); } catch { }
       _loading = true;
       _code.Text = string.Join("\r\n", _doc.CodeLines.ToArray());
       _loading = false;
+      try {
+        int len = _code.Text.Length;
+        if (selLen > 0) {
+          int ss = Math.Max(0, Math.Min(selStart, len));
+          _code.Select(ss, Math.Min(selLen, len - ss));
+        } else {
+          _code.Select(Math.Max(0, Math.Min(caret, len)), 0);
+        }
+        if (firstLine >= 0) _code.ScrollToLine(Math.Max(0, Math.Min(firstLine, Math.Max(0, _code.LineCount - 1))));
+      } catch { }
       UpdateGutter();
       MarkDirty();
     }
@@ -587,17 +725,19 @@ namespace QmModern {
       ApplyFromUi();
       _doc.ReparseVars();
       string code = string.Join("\n", _doc.CodeLines.ToArray());
+      // 把左侧 UserVar 面板里当前编辑的值带入解释器；否则脚本读到的是未更新的代码默认值
+      Dictionary<string, object> vars = QInterpreter.VarsFromDoc(_doc);
       _lastResultSig = "";
       if (_win != null) {
-        if (!_win.StartScriptChecked(_name, code, _doc.RepeatType, _doc.RepeatNumber, _win.ScriptDir, StopKeyName())) {
+        if (!_win.StartScriptChecked(_name, code, _doc.RepeatType, _doc.RepeatNumber, _win.ScriptDir, StopKeyName(), vars)) {
           SetStatus("已取消运行（风险指令确认未通过）", Theme.Text2);
           UpdateRunButton();
           return;
         }
       } else {
-        Engine.StartScript(_name, code, _doc.RepeatType, _doc.RepeatNumber, "", StopKeyName());
+        Engine.StartScript(_name, code, _doc.RepeatType, _doc.RepeatNumber, "", StopKeyName(), vars);
       }
-      SetStatus("正在运行…", Theme.Accent);
+      SetStatus("正在运行…", Theme.Emphasis);
       UpdateRunButton();
     }
 
@@ -623,6 +763,8 @@ namespace QmModern {
         Directory.CreateDirectory(rec);
         string target = Path.Combine(rec, _name + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".Q");
         File.Move(_path, target);
+        // 记录内置脚本墓碑：全用户安装首次启动不再把用户删掉的内置模板重新复制回来
+        if (_win != null) _win.RecordDeletedScript(Path.GetFileName(_path));
         _dirty = false;
         _win.OnScriptDeleted();
       } catch (Exception ex) {

@@ -137,6 +137,7 @@ namespace QmModern {
   abstract class St { public int Line; }
   class Block { public List<St> Stmts = new List<St>(); }
   class AssignSt : St { public string Name; public Expr Value; }
+  class DimSt : St { public List<string> Names = new List<string>(); }
   class CommandSt : St { public string Name; public List<Expr> Args; }
   class CallSt : St { public Expr Call; }
   class IfSt : St {
@@ -286,7 +287,21 @@ namespace QmModern {
         case "WHILE": return ParseWhile();
         case "SELECT CASE": return ParseSelect();
         case "SUB": case "FUNCTION": ParseSub(); return null;
-        case "DIM": return null;
+        case "DIM": {
+          DimSt ds = new DimSt { Line = curLine };
+          pos = 1;
+          while (pos < toks.Count) {
+            while (pos < toks.Count && IsOp(Cur, ",")) pos++;
+            if (pos >= toks.Count) break;
+            if (Cur.Kind == "id") {
+              ds.Names.Add(Cur.Text);
+              pos++;
+              if (IsWord(Cur, "As")) { pos++; if (pos < toks.Count && Cur.Kind == "id") pos++; }
+            } else pos++;
+            if (pos < toks.Count && !IsOp(Cur, ",")) break; // 容忍非标准 Dim 写法，不阻断整份脚本编译
+          }
+          return ds.Names.Count > 0 ? ds : null;
+        }
         case "EXIT": case "EXIT DO": case "EXIT FOR": case "EXIT WHILE": case "EXIT SUB": case "EXIT FUNCTION": {
           if (toks.Count < 2) throw new QError(curLine, "Exit 后缺少内容");
           string kind = toks[1].Text.ToUpperInvariant();
@@ -725,6 +740,8 @@ namespace QmModern {
     Dictionary<string, SubDef> defs;
     Block main;
     Dictionary<string, object> vars = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+    class LocalScope { public HashSet<string> Declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase); public Dictionary<string, object> Values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase); }
+    readonly List<LocalScope> _scopes = new List<LocalScope>();
     Dictionary<string, int> labels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     int steps;
     int curLine;
@@ -745,27 +762,54 @@ namespace QmModern {
       "InputBox/CreateObject(\"WScript.Shell\")", "GetScreenResolution", "GetClipboard/SetClipboard", "SetSimMode", "EndScript"
     };
 
-    public QInterpreter(string code, IScriptHost host) {
+    public QInterpreter(string code, IScriptHost host) : this(code, host, null) { }
+
+    public QInterpreter(string code, IScriptHost host, IDictionary<string, object> initialVars) {
       this.host = host;
-      List<StmtLine> ls = QLexer.SplitStatements(new List<string>(code.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')));
+      List<string> rawLines = new List<string>((code ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'));
+      List<StmtLine> ls = QLexer.SplitStatements(new List<string>(rawLines));
       QParser p = new QParser(ls);
       main = p.ParseProgram();
       defs = p.Defs;
+      // 先取脚本内 UserVar 声明行的默认值（直接以字符串启动脚本时也不丢失参数），再用调用方传入的当前值覆盖
+      bool hasUserVar = false;
+      foreach (string ln in rawLines) {
+        string t = (ln ?? "").TrimStart();
+        if (t.Length > 7 && t.StartsWith("UserVar", StringComparison.OrdinalIgnoreCase) && char.IsWhiteSpace(t[7])) { hasUserVar = true; break; }
+      }
+      if (hasUserVar) {
+        try {
+          QScriptDoc td = new QScriptDoc();
+          td.CodeLines.AddRange(rawLines);
+          td.ReparseVars();
+          foreach (KeyValuePair<string, object> kv in VarsFromDoc(td)) vars[kv.Key] = kv.Value;
+        } catch { }
+      }
+      if (initialVars != null) {
+        foreach (KeyValuePair<string, object> kv in initialVars) vars[kv.Key] = kv.Value;
+      }
     }
 
-    public QInterpreter(QScriptDoc doc, IScriptHost host) : this(string.Join("\n", doc.CodeLines.ToArray()), host) {
-      RepeatType = doc.RepeatType;
-      RepeatNumber = doc.RepeatNumber;
-      // 把 UserVar 的当前值注入为全局变量
+    /// <summary>把脚本文档中 UserVar 的当前值转换为解释器初始全局变量。</summary>
+    public static Dictionary<string, object> VarsFromDoc(QScriptDoc doc) {
+      Dictionary<string, object> d = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+      if (doc == null) return d;
       foreach (QUserVar v in doc.Vars) {
-        if (v.Kind == "string") vars[v.Name] = v.StrValue ?? "";
-        else if (v.Kind == "droplist") vars[v.Name] = (double)v.SelectedValue;
+        if (v == null || string.IsNullOrEmpty(v.Name)) continue;
+        if (v.Kind == "string") d[v.Name] = v.StrValue ?? "";
+        else if (v.Kind == "droplist") d[v.Name] = (double)v.SelectedValue;
         else {
-          double d;
-          if (!double.TryParse((v.NumText ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) d = 0;
-          vars[v.Name] = d;
+          double n;
+          if (!double.TryParse((v.NumText ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out n)) n = 0;
+          d[v.Name] = n;
         }
       }
+      return d;
+    }
+
+    public QInterpreter(QScriptDoc doc, IScriptHost host) : this(string.Join("\n", doc.CodeLines.ToArray()), host, VarsFromDoc(doc)) {
+      RepeatType = doc.RepeatType;
+      RepeatNumber = doc.RepeatNumber;
     }
 
     public string Run() {
@@ -852,7 +896,17 @@ namespace QmModern {
     void ExecStmt(St st) {
       if (st is AssignSt) {
         AssignSt a = (AssignSt)st;
-        vars[a.Name] = Eval(a.Value);
+        SetVar(a.Name, Eval(a.Value));
+        return;
+      }
+      if (st is DimSt) {
+        DimSt ds = (DimSt)st;
+        if (_scopes.Count > 0) {
+          LocalScope sc = _scopes[_scopes.Count - 1];
+          foreach (string name in ds.Names) {
+            if (sc.Declared.Add(name) && !sc.Values.ContainsKey(name)) sc.Values[name] = 0.0;
+          }
+        }
         return;
       }
       if (st is CommandSt) {
@@ -880,7 +934,7 @@ namespace QmModern {
         while (Truthy(Eval(w.Cond))) {
           CheckStop(); Tick();
           try { Exec(w.Body); }
-          catch (QExitException ex) { if (ex.Kind == "DO" || ex.Kind == "FOR" || ex.Kind == "WHILE") break; throw; }
+          catch (QExitException ex) { if (ex.Kind == "WHILE") break; throw; }
         }
         return;
       }
@@ -900,7 +954,7 @@ namespace QmModern {
         if (step == 0) throw new QError(s.Line, "For Step 不能为 0");
         for (double v = from; step > 0 ? v <= to : v >= to; v += step) {
           CheckStop(); Tick();
-          vars[s.Var] = v;
+          SetVar(s.Var, v);
           try { Exec(s.Body); }
           catch (QExitException ex) { if (ex.Kind == "FOR") break; throw; }
           object cur = GetVarValue(s.Var);
@@ -954,8 +1008,8 @@ namespace QmModern {
           if (up == "GETSCREENRESOLUTION") host.GetScreenRes(out a, out b); else host.GetCursorPos(out a, out b);
           if (ce.Args.Count >= 2) {
             VarE v1 = ce.Args[0] as VarE; VarE v2 = ce.Args[1] as VarE;
-            if (v1 != null) vars[v1.Name] = (double)a;
-            if (v2 != null) vars[v2.Name] = (double)b;
+            if (v1 != null) SetVar(v1.Name, (double)a);
+            if (v2 != null) SetVar(v2.Name, (double)b);
           }
           return;
         }
@@ -967,7 +1021,7 @@ namespace QmModern {
 
     object InvokeCallable(CallE ce) {
       string up = ce.Name.ToUpperInvariant();
-      if (up == "RUNAPP") { RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(ce.Args[0])), false, 1); return 0.0; }
+      if (up == "RUNAPP") return ExecRunApp(ce.Args, ce.Line);
       if (BuiltinFunctionNames.Contains(up)) return CallBuiltin(up, ce);
       SubDef d;
       if (defs.TryGetValue(ce.Name, out d)) return CallUser(d, ce);
@@ -976,27 +1030,43 @@ namespace QmModern {
       throw new QError(ce.Line, "未知函数或子程序: " + ce.Name);
     }
 
+    /// <summary>RunApp 命令/函数/子程序统一入口：第 2 参数 wait=True 时等待退出并返回退出码，默认不等待（返回 0）。</summary>
+    double ExecRunApp(List<Expr> args, int line) {
+      if (args == null || args.Count < 1) throw new QError(line, "RunApp 缺少要启动的命令（路径或命令行）");
+      string cmd = ToStr(Eval(args[0]));
+      bool wait = args.Count >= 2 && Truthy(Eval(args[1]));
+      int style = args.Count >= 3 ? (int)Num(Eval(args[2])) : 1;
+      return (double)host.RunCommand(cmd, wait, style);
+    }
+
+    /// <summary>执行用户 Sub/Function：形参、Dim 局部变量和函数返回名为调用局部作用域；其他变量直接读写全局，异常路径也会恢复局部作用域。</summary>
     object CallUser(SubDef d, CallE ce) {
       if (ce.Args.Count != d.Params.Count) throw new QError(ce.Line, d.Name + " 需要 " + d.Params.Count + " 个参数");
       object[] av = new object[ce.Args.Count];
       for (int i = 0; i < av.Length; i++) av[i] = Eval(ce.Args[i]);
       if (callDepth >= MaxCallDepth) throw new QError(ce.Line, "子程序调用层级过深（超过 " + MaxCallDepth + " 层，可能存在无限递归）");
       callDepth++;
+      LocalScope sc = new LocalScope();
+      for (int i = 0; i < d.Params.Count; i++) {
+        sc.Declared.Add(d.Params[i]);
+        sc.Values[d.Params[i]] = av[i];
+      }
+      if (d.IsFunction) {
+        sc.Declared.Add(d.Name);
+        sc.Values[d.Name] = 0.0;
+      }
+      _scopes.Add(sc);
       try {
-        Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
         try {
           Exec(d.Body);
         } catch (QExitException ex) {
           if (ex.Kind != "SUB") throw;
-        } catch (QEndScriptException) { throw; }
+        }
         object ret = null;
-        if (d.IsFunction) { vars.TryGetValue(d.Name, out ret); }
-        // 恢复调用前的变量（子程序局部）
-        vars.Clear();
-        foreach (var kv in saved) vars[kv.Key] = kv.Value;
+        if (d.IsFunction) { sc.Values.TryGetValue(d.Name, out ret); }
         return ret;
       } finally {
+        _scopes.RemoveAt(_scopes.Count - 1);
         callDepth--;
       }
     }
@@ -1006,24 +1076,9 @@ namespace QmModern {
       if (IsCommandName(up)) { ExecCommandArgs(name, args, line); return; }
       SubDef d;
       if (defs.TryGetValue(name, out d)) {
-        // 无括号调用子程序：SayString? 不允许；用户子程序可无参
-        CallE ce = new CallE { Name = name, Line = line };
-        object[] av = new object[args.Count];
-        for (int i = 0; i < args.Count; i++) av[i] = Eval(args[i]);
-        if (av.Length != d.Params.Count) throw new QError(line, name + " 需要 " + d.Params.Count + " 个参数");
-        if (callDepth >= MaxCallDepth) throw new QError(line, "子程序调用层级过深（超过 " + MaxCallDepth + " 层，可能存在无限递归）");
-        callDepth++;
-        try {
-          Dictionary<string, object> saved = new Dictionary<string, object>(vars, StringComparer.OrdinalIgnoreCase);
-          for (int i = 0; i < av.Length; i++) vars[d.Params[i]] = av[i];
-          try { Exec(d.Body); }
-          catch (QExitException ex) { if (ex.Kind != "SUB") throw; }
-          vars.Clear();
-          foreach (var kv in saved) vars[kv.Key] = kv.Value;
-          return;
-        } finally {
-          callDepth--;
-        }
+        // 无括号调用用户子程序：复用 CallUser（参数求值、错误信息与局部作用域语义保持一致）
+        CallUser(d, new CallE { Name = name, Args = args, Line = line });
+        return;
       }
       throw new QError(line, "未知命令: " + name);
     }
@@ -1124,8 +1179,7 @@ namespace QmModern {
           return;
         }
         case "RUNAPP": {
-          if (args.Count < 1) throw new QError(line, "RunApp 缺少路径");
-          host.RunCommand(ToStr(Eval(args[0])), false, 1);
+          ExecRunApp(args, line);
           return;
         }
         case "SETSIMMODE": return;
@@ -1212,7 +1266,8 @@ namespace QmModern {
         case "CSTR": RequireArgs(ce, 1); return ToStr(Eval(a[0]));
         case "CINT": case "CLNG": RequireArgs(ce, 1); return (double)Math.Round(Num(Eval(a[0])), MidpointRounding.AwayFromZero);
         case "CDBL": RequireArgs(ce, 1); return Num(Eval(a[0]));
-        case "INT": case "FIX": RequireArgs(ce, 1); return Math.Floor(Num(Eval(a[0])));
+        case "INT": RequireArgs(ce, 1); return Math.Floor(Num(Eval(a[0])));
+        case "FIX": RequireArgs(ce, 1); return Math.Truncate(Num(Eval(a[0])));
         case "ABS": RequireArgs(ce, 1); return Math.Abs(Num(Eval(a[0])));
         case "SQR": RequireArgs(ce, 1); return Math.Sqrt(Num(Eval(a[0])));
         case "SIN": RequireArgs(ce, 1); return Math.Sin(Num(Eval(a[0])));
@@ -1265,7 +1320,7 @@ namespace QmModern {
           } catch (QError) { throw; }
           catch (Exception ex) { throw new QError(ce.Line, "CreateObject 失败: " + ex.Message); }
         }
-        case "RUNAPP": RequireArgs(ce, 1); host.RunCommand(ToStr(Eval(a[0])), false, 1); return 0.0;
+        case "RUNAPP": return ExecRunApp(ce.Args, ce.Line);
         case "GETCLIPBOARD": return host.GetClipboard() ?? "";
         case "SETCLIPBOARD": RequireArgs(ce, 1); host.SetClipboard(ToStr(Eval(a[0]))); return 0.0;
         case "__IFCOLOR": {
@@ -1429,7 +1484,22 @@ namespace QmModern {
       throw new QError(line, "对象不支持方法: " + method);
     }
 
+    void SetVar(string name, object value) {
+      if (_scopes.Count > 0) {
+        LocalScope top = _scopes[_scopes.Count - 1];
+        if (top.Declared.Contains(name)) { top.Values[name] = value; return; }
+      }
+      vars[name] = value;
+    }
+
     object GetVarValue(string name) {
+      if (_scopes.Count > 0) {
+        LocalScope top = _scopes[_scopes.Count - 1];
+        if (top.Declared.Contains(name)) {
+          object lv;
+          return top.Values.TryGetValue(name, out lv) ? lv : 0.0;
+        }
+      }
       object v;
       if (vars.TryGetValue(name, out v)) return v;
       switch (name.ToUpperInvariant()) {

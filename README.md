@@ -9,25 +9,27 @@
 ## 功能一览
 
 - **10 个原生工具**：连点器 Pro、自动翻页阅读器、键盘连发器、防休眠助手、番茄钟休息提醒、一键锁屏、宏录制器、屏幕取色器、鼠标防挂机、屏幕标尺。
-- **Q 语言解释器**：直接运行 `脚本库\*.Q`，支持 UserVar、If/ElseIf、For/Do/While、Sub/Function、键鼠/窗口/剪贴板/文件等常用指令。内置 27 个原创示例脚本（22 个顶层 `.Q`、`网页\` 4 个 `.Q`、`自动备份\` 1 个 `.Q`）与 10 个 `.bak` 备份示例，自测 49 项；脚本库全部为项目原创内容，按 MIT 授权。
+- **Q 语言解释器**：直接运行 `脚本库\*.Q`，支持 UserVar、If/ElseIf、For/Do/While、Sub/Function、键鼠/窗口/剪贴板/文件等常用指令。内置 27 个原创示例脚本（22 个顶层 `.Q`、`网页\` 4 个 `.Q`、`自动备份\` 1 个 `.Q`）与 10 个 `.bak` 备份示例，自测 57 项；脚本库全部为项目原创内容，按 MIT 授权。
 - **界面定制**：深色 / 浅色主题，8 套强调色，星砂 / 经纬 / 流光 / 无底纹，品牌名称与副标，侧栏宽度 176–280 px，全部实时预览并持久化。
 - **权限与更新**：设置页显示运行权限并可一键以管理员身份重启；可手动检查 GitHub 最新版本；自动更新检查默认开启（每 24 小时最多一次、仅请求本仓库 Releases 地址），可在设置页关闭，有新版本时只提示、不自动下载安装。
 - **全局热键**：`F8` 启停当前原生工具，`F9` 停止全部，`F12` 停止当前 Q 脚本。
 
 ## 下载安装包（推荐）
 
-**[下载 天工工作台 v4.1.2 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.1.2/TianGong-Workbench-v4.1.2-Setup.exe)**（SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)，每次发布同时附带 `SHA256SUMS.txt` 校验文件与 `winget` 清单包；历史版本 v4.1.0 仍保留在 Releases）
+**[下载 天工工作台 v4.1.3 安装包](https://github.com/dream07218/tiangong-workbench/releases/download/v4.1.3/TianGong-Workbench-v4.1.3-Setup.exe)**（SHA256 与更新说明见 [Releases](https://github.com/dream07218/tiangong-workbench/releases)，每次发布同时附带 `SHA256SUMS.txt` 校验文件与 `winget` 清单包；历史版本仍保留在 Releases）
 
 - **系统要求**：Windows 10 / 11 64 位，.NET Framework 4.x（系统自带）。
 - 双击安装，自选空文件夹；默认安装到 `%LOCALAPPDATA%\Programs\TianGong`，安装与卸载都**无需管理员权限**。
-- 管理员可用 `Setup.exe --all-users` 安装到 `%ProgramFiles%\TianGong`（供所有账户使用）。全用户安装共享的程序目录不存放用户脚本：程序会为每个账户自动把脚本库定位到 `%LOCALAPPDATA%\TianGong\脚本库`，首次启动从内置模板复制（不覆盖已有文件），新建、录制、保存都写入该用户目录，避免跨账户泄露与写入失败。
+- 管理员可用 `Setup.exe --all-users` 安装到 `%ProgramFiles%\TianGong`（供所有账户使用）。全用户安装共享的程序目录不存放用户脚本：程序会为每个账户自动把脚本库定位到 `%LOCALAPPDATA%\TianGong\脚本库`，首次启动从内置模板复制（不覆盖已有文件），新建、录制、保存都写入该用户目录，避免跨账户泄露与写入失败。全用户服务目录 ACL 仅允许 Administrators / SYSTEM 写入，普通用户只有读取和执行权限。
 - 自动创建开始菜单快捷方式，可选创建桌面快捷方式；完成后可选立即启动。安装器支持高 DPI、高对比度模式与键盘操作（Tab / Enter / Esc）。
 - 安装包已内置主程序、脚本库与使用说明。**升级**时再次运行安装包选择原目录即可：未修改的内置脚本随版本更新，用户修改或新增的脚本自动保留；勾选「覆盖已有内置脚本（修复安装）」可恢复被改坏的内置脚本。
 - **修复**：Windows「设置 → 应用 → 已安装的应用 → 天工工作台 → 修改」，或运行 `Setup.exe --repair-ui "<安装目录>"`。
 - **卸载**：Windows「设置 → 应用 → 已安装的应用 → 天工工作台」或运行 `%LOCALAPPDATA%\TianGong\uninstall.exe`（全用户安装运行 `%ProgramData%\TianGong\uninstall.exe`，非管理员会自动请求 UAC 提权）。卸载只删除当前作用域注册表中 `InstallLocation` 与安装目录匹配的卸载项、安装清单登记且未被修改的文件，用户新增或修改的脚本会保留；安装前已存在的同名桌面快捷方式会被备份并在卸载时恢复；随后延迟清理助手副本、修复入口与程序日志。
 - **崩溃恢复**：安装中断或断电后，下次启动安装器/卸载器会按 `pending-install.txt` 自动还原文件、注册表与快捷方式并清理临时目录；恢复日志路径仅接受 `%TEMP%` 下 `TianGongBackup-` / `TianGongStage-` 前缀的直接子目录，且跳过重解析点，非法日志会被忽略并删除。
-- **静默命令行**（供脚本调用）：
-  - `Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users]`
+- **静默命令行**（供脚本调用；参数顺序无关，未知/缺值/互斥参数返回 `2` 并打印帮助）：
+  - `Setup.exe --silent-install <目录> [--no-desktop] [--repair] [--all-users] [--hc]`
+  - `Setup.exe --repair-ui <目录> [--all-users] [--hc]`
+  - `Setup.exe --help`（列出全部参数与退出码）
   - `uninstall.exe --silent-uninstall <目录>`
   - 返回码：`0` 成功、`1` 失败、`2` 参数错误；日志位于 `%LOCALAPPDATA%\TianGong\logs\setup.log`（超过 256 KB 自动轮转）。
 - **版本更新**：设置页「版本更新」可手动检查最新 Release；「启动时自动检查更新」默认开启（每 24 小时最多一次，可在设置页取消勾选），只提示不自动下载安装；需要回退时可从 Releases 页面手动下载历史版本覆盖安装。更新检查只访问 `https://github.com/dream07218/tiangong-workbench/releases/` 白名单地址。
@@ -35,7 +37,7 @@
 
 ## 直接运行
 
-下载仓库根目录的 `天工工作台.exe` 即可运行（普通权限启动，不触发 UAC；设置页可一键以管理员身份重启来操控管理员窗口）；相同目录需保留 `脚本库\`。程序版本号 4.1.2.0，文件属性包含产品名、公司、版权与版本信息。
+下载仓库根目录的 `天工工作台.exe` 即可运行（普通权限启动，不触发 UAC；设置页可一键以管理员身份重启来操控管理员窗口）；相同目录需保留 `脚本库\`。程序版本号 4.1.3.0，文件属性包含产品名、公司、版权与版本信息。
 
 配置保存在 `%APPDATA%\TianGong\config.ini`（原子保存并保留 `.bak`，非法值自动钳制、损坏时回退备份并提示）；运行日志写入 `%LOCALAPPDATA%\TianGong\logs\app.log`（超过 256 KB 轮转为 `app.log.1`，单条最长 1200 字符；`TracePrint` 日志脱敏不记录完整文本）。
 
@@ -52,10 +54,10 @@
 ## 目录结构
 
 ```
-├─ 天工工作台.exe         可直接运行的 v4.1.2 主程序（asInvoker + 版本资源，由确定性构建生成）
-├─ VERSION                单一版本源（4.1.2），发布工作流强制校验
+├─ 天工工作台.exe         可直接运行的 v4.1.3 主程序（asInvoker + 版本资源，由确定性构建生成）
+├─ VERSION                单一版本源（4.1.3），发布工作流强制校验
 ├─ CHANGELOG.md           变更日志
-├─ release-notes/         各版本发布说明（v4.1.2.md 为当前 Release 正文模板）
+├─ release-notes/         各版本发布说明（v4.1.3.md 为当前 Release 正文模板）
 ├─ LICENSE                MIT 许可证（覆盖程序与脚本库）
 ├─ THIRD-PARTY-NOTICES.txt 第三方许可（Lucide ISC、构建期 Roslyn、字体与原创脚本库声明）
 ├─ 源码/现代界面/         C# WPF 源码、图标、清单与 build.cmd / build-app.ps1
@@ -73,9 +75,9 @@
 环境：Windows 10 / 11，.NET Framework 4.x（系统自带），PowerShell 7（PowerShell 5.1 亦可），Python 3，无需 Visual Studio。
 
 - 仅编译主程序：在 `源码\现代界面\` 下运行 `build.cmd`（调用 `build-app.ps1`），会用固定版本 Roslyn 确定性编译并更新仓库根目录的 `天工工作台.exe`。
-- 完整构建安装包：在仓库根目录执行 `pwsh installer\build-installer.ps1`，自动读取 `VERSION`、下载并校验 Roslyn 3.11.0（也支持 `-SourceZip` 离线指定）、编译主程序与卸载助手、把脚本统一为 GBK + CRLF 并打入确定性 `payload.zip`，最终在 `dist\` 生成 `TianGong-Workbench-v4.1.2-Setup.exe`、`SHA256SUMS.txt` 并打印 SHA256。正式构建不包含任何 `DEV_TOOLS` 测试入口。
-- 测试：先构建 `pwsh installer\build-installer.ps1 -DevTools -OutDir dist-e2e`，再运行 `pwsh installer\test-installer.ps1`（默认使用 `dist-e2e` 并校验其中确实包含测试入口；通过 `TIANGONG_TEST_ROOT` 沙盒隔离，不触碰真实桌面/注册表/开始菜单；覆盖图形向导 smoke、特殊路径安装、故障注入回滚、快捷方式冲突恢复、升级/修复、合法与非法崩溃恢复、卸载自清理，以及非管理员 `--all-users` 拒绝用例）。主程序自测：`天工工作台.exe --selftest <报告路径> 脚本库`（49 项）。
-- 生成 winget 清单：`pwsh installer\make-winget-manifest.ps1 -ReleaseDate 2026-12-31`，动态填写 `ReleaseDate`、生成 `neutral` 架构清单并校验结构后调用 `winget validate`（部分 winget 1.30 预览版对多文件目录误报 incomplete 时自动改用等价单文件清单兜底），输出 `dist\TianGong-Workbench-v4.1.2-winget.zip`。
+- 完整构建安装包：在仓库根目录执行 `pwsh installer\build-installer.ps1`，自动读取 `VERSION`、下载并校验 Roslyn 3.11.0（也支持 `-SourceZip` 离线指定）、编译主程序与卸载助手、把脚本统一为 GBK + CRLF 并打入确定性 `payload.zip`，最终在 `dist\` 生成 `TianGong-Workbench-v4.1.3-Setup.exe`、`SHA256SUMS.txt` 并打印 SHA256。正式构建不包含任何 `DEV_TOOLS` 测试入口。
+- 测试：先构建 `pwsh installer\build-installer.ps1 -DevTools -OutDir dist-e2e`，再运行 `pwsh installer\test-installer.ps1`（默认使用 `dist-e2e` 并校验其中确实包含测试入口；通过 `TIANGONG_TEST_ROOT` 沙盒隔离，不触碰真实桌面/注册表/开始菜单；覆盖图形向导 smoke、参数顺序无关与错误码/引号转义、服务目录 ACL、特殊路径安装、故障注入回滚、快捷方式冲突恢复、升级/修复、合法与非法崩溃恢复、卸载自清理，以及非管理员 `--all-users` 拒绝用例；当前本地非管理员环境 48 项通过，管理员全用户正向用例由管理员环境执行）。主程序自测：`天工工作台.exe --selftest <报告路径> 脚本库`（57 项）。
+- 生成 winget 清单：`pwsh installer\make-winget-manifest.ps1 -ReleaseDate 2026-12-31`，动态填写 `ReleaseDate`、生成 `neutral` 架构清单并校验结构后调用 `winget validate`（部分 winget 1.30 预览版对多文件目录误报 incomplete 时自动改用等价单文件清单兜底），输出 `dist\TianGong-Workbench-v4.1.3-winget.zip`。
 - 发布：推送 `VERSION`、`installer/`、源码、脚本库、使用说明或发布说明的改动到 `main`（或手动触发 `Release Installer`）。工作流全部 Actions 固定提交 SHA、checkout 不持久化凭据，拆分为只读 `build` 与最小 `contents: write` 的 `publish`（`release` 环境）；`build` 做版本一致性、确定性构建、核验仓库主程序哈希、二次构建比对、自测、DEV_TOOLS 构建与 E2E、正式包无后门扫描、winget 清单生成；`publish` 只在 tag 与 Release 都不存在时新建，或对指向当前提交的 tag-only 中断状态用 `--verify-tag` 补建，对草稿 Release、标签指向其他提交、资产/说明不一致直接失败，已存在 Release 仅只读复核，绝不覆盖资产或移动标签。新版本需提升 `VERSION` 并新增 `release-notes/vX.Y.Z.md`。
 - 可选代码签名：配置仓库 Secrets `TG_CERT_PFX_BASE64`（PFX 的 Base64）与 `TG_CERT_PFX_PASSWORD`；工作流在一次性 runner 中导入证书并用 `signtool` 签名后清理。
 

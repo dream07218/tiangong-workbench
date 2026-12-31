@@ -122,9 +122,16 @@ namespace QmModern {
       nm.TextTrimming = TextTrimming.None;
       nameRow.Children.Add(nm);
       if (it.Enabled) {
-        Border eb = Ui.Pill("启动 " + QScriptDoc.VkToName(it.BeginHotkey), Theme.Success, Ui.Alpha(Theme.Success.Color, 0.16));
+        // 胶囊显示真实注册结果：成功为“启动 Fx”，被占用/重复/无效时显示未注册原因，不再一律显示成功
+        string hkStatus = _win.ScriptHotkeyStatus(it.FilePath);
+        bool hkOk = hkStatus == null || hkStatus.StartsWith("启动", StringComparison.Ordinal);
+        string hkText = hkStatus ?? ("启动 " + QScriptDoc.VkToName(it.BeginHotkey));
+        SolidColorBrush pillFg = hkOk ? Theme.Success : Theme.Warn;
+        Brush pillBg = Theme.IsHighContrast ? Theme.Bg2 : Ui.Alpha(pillFg.Color, 0.16);
+        Border eb = Ui.Pill(hkText, pillFg, pillBg);
         eb.Margin = new Thickness(8, 0, 0, 0);
         eb.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(eb, "启动热键状态：" + hkText);
         nameRow.Children.Add(eb);
       }
       TextBlock ds = Ui.Text(it.Desc, 11.5, Theme.Text2);
@@ -134,17 +141,19 @@ namespace QmModern {
       Border hot = Ui.KeyCap(it.HotkeyText);
       hot.Margin = new Thickness(0, 0, 10, 0);
       Border badge;
-      if (it.Builtin) badge = Ui.Pill("原生工具", Theme.Accent, Theme.AccentSoft);
+      if (it.Builtin) badge = Ui.Pill("原生工具", Theme.Emphasis, Theme.Bg2);
       else badge = Ui.Pill("Q 语言", Theme.Text2, Theme.Bg2);
       badge.Margin = new Thickness(0, 0, 10, 0);
 
       Button edit = Ui.Small(Ui.SubtleBtn("编辑", delegate { _win.ShowEditor(it); }), 12, new Thickness(13, 6, 13, 6));
       edit.VerticalAlignment = VerticalAlignment.Center;
       edit.Margin = new Thickness(0, 0, 8, 0);
+      AutomationProperties.SetName(edit, "编辑脚本 " + it.Name);
 
       Button run = Ui.Small(Ui.SubtleBtn("运行", null), 12.5, new Thickness(15, 6, 15, 6));
-      run.Foreground = Theme.Accent; run.BorderBrush = Theme.Accent; run.FontWeight = FontWeights.SemiBold;
+      run.Foreground = Theme.Emphasis; run.BorderBrush = Theme.Accent; run.FontWeight = FontWeights.SemiBold;
       run.VerticalAlignment = VerticalAlignment.Center;
+      AutomationProperties.SetName(run, "运行脚本 " + it.Name);
       ScriptItem captured = it;
       run.Click += delegate { RunOrStop(captured); };
 
@@ -163,8 +172,11 @@ namespace QmModern {
       row.KeyDown += delegate (object s, KeyEventArgs e) {
         if (e.Key == Key.Enter || e.Key == Key.Space) { _win.ShowEditor(it); e.Handled = true; }
       };
-      row.GotKeyboardFocus += delegate { row.BorderBrush = Theme.Accent; };
-      row.LostKeyboardFocus += delegate { row.BorderBrush = IsRunning(it.Name) ? Theme.Accent : Theme.Border1; };
+      row.GotKeyboardFocus += delegate { row.BorderBrush = Theme.Accent; row.BorderThickness = new Thickness(1.5); };
+      row.LostKeyboardFocus += delegate { SyncEngine(); };
+      // 行内按钮（编辑/运行）获得焦点时也让整行显示焦点描边
+      row.AddHandler(Keyboard.GotKeyboardFocusEvent, new KeyboardFocusChangedEventHandler(delegate { SyncEngine(); }), true);
+      row.AddHandler(Keyboard.LostKeyboardFocusEvent, new KeyboardFocusChangedEventHandler(delegate { SyncEngine(); }), true);
       return row;
     }
 
@@ -184,12 +196,14 @@ namespace QmModern {
         Border row; Button run;
         if (!_rowByName.TryGetValue(it.Name, out row) || !_runByName.TryGetValue(it.Name, out run)) continue;
         bool running = IsRunning(it.Name);
+        bool focused = row.IsKeyboardFocusWithin;
         run.Content = running ? "■ 停止" : "运行";
         run.Background = running ? Theme.Accent : Theme.Bg2;
-        run.Foreground = running ? Theme.AccentText : Theme.Accent;
+        run.Foreground = running ? Theme.AccentText : Theme.Emphasis;
         run.BorderBrush = Theme.Accent;
-        row.Background = running ? Ui.Alpha(Theme.Accent.Color, 0.09) : Theme.Bg1;
-        row.BorderBrush = running ? Theme.Accent : Theme.Border1;
+        row.Background = running ? (Theme.IsHighContrast ? Theme.Bg1 : Ui.Alpha(Theme.Accent.Color, 0.09)) : Theme.Bg1;
+        row.BorderBrush = (running || focused) ? Theme.Accent : Theme.Border1;
+        row.BorderThickness = new Thickness(focused ? 1.5 : 1);
       }
     }
 
@@ -274,6 +288,10 @@ namespace QmModern {
       Grid tg = new Grid(); tg.ColumnDefinitions.Add(new ColumnDefinition()); tg.ColumnDefinitions.Add(new ColumnDefinition());
       _themeDark = ThemeOption("深色", "适合夜间与游戏场景", "moon", delegate { _win.SetTheme(true); });
       _themeLight = ThemeOption("浅色", "清爽明亮，白天更舒服", "sun", delegate { _win.SetTheme(false); });
+      _themeDark.GotKeyboardFocus += delegate { SyncTheme(); };
+      _themeDark.LostKeyboardFocus += delegate { SyncTheme(); };
+      _themeLight.GotKeyboardFocus += delegate { SyncTheme(); };
+      _themeLight.LostKeyboardFocus += delegate { SyncTheme(); };
       _themeDark.Margin = new Thickness(0, 0, 10, 0);
       Ui.Place(tg, _themeDark, 0, 0); Ui.Place(tg, _themeLight, 1, 0);
       Append(card1, tg);
@@ -395,12 +413,8 @@ namespace QmModern {
 
     void OnAdminRestart() {
       if (PlatformServices.IsAdministrator()) return;
-      if (!PlatformServices.TryRelaunchElevated()) {
-        QDialogs.Message("未获得管理员授权（可能取消了 UAC 提示），程序将继续以普通权限运行。");
-        return;
-      }
-      Window w = Window.GetWindow(_body);
-      if (w != null) w.Close(); else Application.Current.Shutdown();
+      // 统一走主窗口入口：先处理未保存的脚本与待落盘配置，再发起提权；失败时保留当前窗口并给出原因
+      _win.RelaunchElevated();
     }
 
     void OnCheckUpdate() {
@@ -425,7 +439,7 @@ namespace QmModern {
       }
       if (info.IsNewer) {
         _updateStatus.Text = "发现新版本 " + info.Tag + "（当前 v" + info.CurrentVersion + "）。点击「打开发布页」下载新版安装包；如需回退，可在发布页选择历史版本安装包，升级/降级都会保留用户脚本。";
-        _updateStatus.Foreground = Theme.Accent;
+        _updateStatus.Foreground = Theme.Emphasis;
       } else {
         _updateStatus.Text = "当前已是最新正式版 v" + info.CurrentVersion + "（远端版本 " + (info.Tag.Length > 0 ? info.Tag : "—") + "）。";
         _updateStatus.Foreground = Theme.Success;
@@ -433,12 +447,16 @@ namespace QmModern {
     }
 
     public void SyncTheme() {
+      if (_themeDark == null || _themeLight == null) return;
       _themeDark.BorderBrush = Theme.IsDark ? Theme.Accent : Theme.Border1;
       _themeLight.BorderBrush = !Theme.IsDark ? Theme.Accent : Theme.Border1;
       _themeDark.BorderThickness = new Thickness(Theme.IsDark ? 1.5 : 1);
       _themeLight.BorderThickness = new Thickness(!Theme.IsDark ? 1.5 : 1);
       _themeDark.Background = Theme.IsDark ? Theme.AccentSoft : Theme.Bg2;
       _themeLight.Background = !Theme.IsDark ? Theme.AccentSoft : Theme.Bg2;
+      // 键盘焦点用更粗的强调描边，与“已选中”的细描边区分开
+      if (_themeDark.IsKeyboardFocusWithin) { _themeDark.BorderBrush = Theme.Accent; _themeDark.BorderThickness = new Thickness(2.5); }
+      if (_themeLight.IsKeyboardFocusWithin) { _themeLight.BorderBrush = Theme.Accent; _themeLight.BorderThickness = new Thickness(2.5); }
     }
 
     public void SyncStats() {
@@ -481,6 +499,11 @@ namespace QmModern {
       b.CornerRadius = new CornerRadius(12); b.BorderThickness = new Thickness(1);
       b.Padding = new Thickness(15, 12, 15, 12); b.Cursor = Cursors.Hand;
       b.Background = Theme.Bg2; b.BorderBrush = Theme.Border1;
+      // 选项卡片可 Tab 聚焦，Enter / 空格切换，并提供屏幕阅读器名称与说明
+      b.Focusable = true;
+      KeyboardNavigation.SetIsTabStop(b, true);
+      AutomationProperties.SetName(b, name + "主题");
+      AutomationProperties.SetHelpText(b, desc + "，按 Enter 或空格切换");
       StackPanel row = new StackPanel(); row.Orientation = Orientation.Horizontal;
       Border tile = Ui.Tile(glyph, Theme.Accent.Color, 34, 17);
       StackPanel tx = new StackPanel(); tx.Margin = new Thickness(11, 0, 0, 0); tx.VerticalAlignment = VerticalAlignment.Center;
@@ -489,6 +512,9 @@ namespace QmModern {
       row.Children.Add(tile); row.Children.Add(tx);
       b.Child = row;
       b.MouseLeftButtonDown += delegate { click(b, null); };
+      b.KeyDown += delegate(object s, KeyEventArgs e) {
+        if (e.Key == Key.Enter || e.Key == Key.Space) { click(b, null); e.Handled = true; }
+      };
       return b;
     }
     static FrameworkElement HotRow(string key, string text) {

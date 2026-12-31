@@ -56,6 +56,20 @@ namespace QmModern {
       ActionCount++;
     }
 
+    /// <summary>停止录制/保存前补发仍处于按下状态的修饰键 KeyUp，避免回放时修饰键卡住。</summary>
+    public void ReleaseHeldModifiers() {
+      if (_modsDown.Count == 0) return;
+      int[] keys = new int[_modsDown.Count];
+      _modsDown.CopyTo(keys);
+      Array.Sort(keys);
+      _modsDown.Clear();
+      PushDelay(Now());
+      foreach (int vk in keys) {
+        Lines.Add("KeyUp " + vk.ToString());
+        ActionCount++;
+      }
+    }
+
     public void LeftClick(int x, int y) {
       PushDelay(Now());
       Lines.Add("MoveTo " + x + ", " + y);
@@ -72,6 +86,7 @@ namespace QmModern {
 
     /// <summary>把录制结果写入脚本库，返回生成的 .Q 路径。</summary>
     public static string SaveScript(string dir, MacroSession s) {
+      s.ReleaseHeldModifiers();
       Directory.CreateDirectory(dir);
       string baseName = "录制_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
       string name = baseName; int n = 1;

@@ -51,8 +51,8 @@ namespace QmModern {
       Cursor = Cursors.Cross;
       FontFamily = new FontFamily(Ui.UiFont);
 
-      Color accent = Theme.Accent.Color;
-      SolidColorBrush accentBrush = new SolidColorBrush(accent);
+      SolidColorBrush accentBrush = Theme.Emphasis; // 动态主题刷（高对比度下为系统前景色）
+      Color lineAccent = Theme.IsHighContrast ? Theme.Text1.Color : Theme.Accent.Color;
 
       _canvas = new Canvas();
       _canvas.Background = new SolidColorBrush(Color.FromArgb(0x18, 0, 0, 0));
@@ -62,7 +62,7 @@ namespace QmModern {
       _rect = new Rectangle();
       _rect.Stroke = accentBrush;
       _rect.StrokeThickness = 1.5;
-      _rect.Fill = new SolidColorBrush(Color.FromArgb(0x26, accent.R, accent.G, accent.B));
+      _rect.Fill = new SolidColorBrush(Color.FromArgb(0x26, lineAccent.R, lineAccent.G, lineAccent.B));
       _rect.IsHitTestVisible = false;
       _rect.Visibility = Visibility.Collapsed;
       _canvas.Children.Add(_rect);
@@ -74,17 +74,17 @@ namespace QmModern {
       // 顶部说明条
       _hint = new Border();
       _hint.CornerRadius = new CornerRadius(14);
-      _hint.Background = new SolidColorBrush(Color.FromArgb(0xF2, 0x0B, 0x12, 0x20));
-      _hint.BorderBrush = accentBrush; _hint.BorderThickness = new Thickness(1);
+      _hint.Background = Theme.Bg1;
+      _hint.BorderBrush = Theme.Emphasis; _hint.BorderThickness = new Thickness(1);
       _hint.Padding = new Thickness(18, 10, 18, 10);
       _hint.IsHitTestVisible = false;
       StackPanel hs = new StackPanel(); hs.Orientation = Orientation.Horizontal;
       TextBlock h1 = new TextBlock();
       h1.Text = "屏幕标尺"; h1.FontFamily = new FontFamily(Ui.DisplayFont); h1.FontSize = 15; h1.FontWeight = FontWeights.Bold;
-      h1.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0xF0, 0xE6)); h1.VerticalAlignment = VerticalAlignment.Center;
+      h1.Foreground = Theme.Text1; h1.VerticalAlignment = VerticalAlignment.Center;
       TextBlock h2 = new TextBlock();
       h2.Text = "　按住左键拖拽框选　·　右键复制尺寸　·　Esc 取消"; h2.FontSize = 12;
-      h2.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4)); h2.VerticalAlignment = VerticalAlignment.Center;
+      h2.Foreground = Theme.Text2; h2.VerticalAlignment = VerticalAlignment.Center;
       hs.Children.Add(h1); hs.Children.Add(h2);
       _hint.Child = hs;
       _canvas.Children.Add(_hint);
@@ -93,20 +93,20 @@ namespace QmModern {
       _panel = new Border();
       _panel.Width = 224;
       _panel.CornerRadius = new CornerRadius(14);
-      _panel.Background = new SolidColorBrush(Color.FromArgb(0xF5, 0x0C, 0x14, 0x22));
-      _panel.BorderBrush = accentBrush; _panel.BorderThickness = new Thickness(1);
+      _panel.Background = Theme.Bg1;
+      _panel.BorderBrush = Theme.Emphasis; _panel.BorderThickness = new Thickness(1);
       _panel.Padding = new Thickness(11, 8, 11, 9);
       _panel.IsHitTestVisible = false;
       StackPanel ps = new StackPanel();
       _sub = new TextBlock();
       _sub.Text = "MEASURE / 像素尺寸"; _sub.FontFamily = new FontFamily(Ui.NumFont); _sub.FontSize = 9.5;
-      _sub.Foreground = new SolidColorBrush(Color.FromRgb(0x8C, 0x9A, 0xB2));
+      _sub.Foreground = Theme.Text3;
       _size = new TextBlock();
       _size.Text = "0 × 0 px"; _size.FontFamily = new FontFamily(Ui.NumFont); _size.FontSize = 19; _size.FontWeight = FontWeights.Bold;
-      _size.Foreground = accentBrush; _size.Margin = new Thickness(0, 3, 0, 2);
+      _size.Foreground = Theme.Emphasis; _size.Margin = new Thickness(0, 3, 0, 2);
       _pos = new TextBlock();
       _pos.Text = "按住左键拖拽开始测量"; _pos.FontSize = 10.5; _pos.TextWrapping = TextWrapping.Wrap;
-      _pos.Foreground = new SolidColorBrush(Color.FromRgb(0xB8, 0xC3, 0xD4));
+      _pos.Foreground = Theme.Text2;
       ps.Children.Add(_sub); ps.Children.Add(_size); ps.Children.Add(_pos);
       _panel.Child = ps;
       _canvas.Children.Add(_panel);

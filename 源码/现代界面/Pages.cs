@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
@@ -27,12 +28,14 @@ namespace QmModern {
       head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
       TextBlock lb = Ui.Text(label, 11.5, Theme.Text2);
       lb.TextTrimming = TextTrimming.None;
-      TextBlock vb = Ui.Mono(fmt(val), 11.5, Theme.Accent, true);
+      TextBlock vb = Ui.Mono(fmt(val), 11.5, Theme.Emphasis, true);
       vb.TextTrimming = TextTrimming.None;
       Ui.Place(head, lb, 0, 0); Ui.Place(head, vb, 1, 0);
       Slider s = new Slider();
       s.Style = (Style)Application.Current.FindResource("SliderModern");
       s.Minimum = min; s.Maximum = max; s.Value = val; s.SmallChange = step; s.LargeChange = step; s.TickFrequency = step;
+      AutomationProperties.SetName(s, label);
+      AutomationProperties.SetHelpText(s, label + " 滑块，可用左右方向键微调");
       s.ValueChanged += delegate {
         vb.Text = fmt(s.Value);
         if (onChange != null) onChange(s.Value);
@@ -57,6 +60,7 @@ namespace QmModern {
         rb.Content = opts[i];
         rb.GroupName = group;
         rb.IsChecked = (i == selected);
+        AutomationProperties.SetName(rb, label + "：" + opts[i]);
         rb.Checked += delegate { if (onSelect != null) onSelect(idx); };
         wp.Children.Add(rb);
       }
@@ -104,7 +108,7 @@ namespace QmModern {
       StackPanel tl = new StackPanel(); tl.Orientation = Orientation.Horizontal;
       Border tile = Ui.Tile(def.Glyph, def.Accent, 42, 20);
       StackPanel tmeta = new StackPanel(); tmeta.VerticalAlignment = VerticalAlignment.Center; tmeta.Margin = new Thickness(11, 0, 0, 0);
-      TextBlock tno = Ui.Mono("NO." + toolIdx.ToString("00"), 10, Theme.Accent, true); tno.TextTrimming = TextTrimming.None;
+      TextBlock tno = Ui.Mono("NO." + toolIdx.ToString("00"), 10, Theme.Emphasis, true); tno.TextTrimming = TextTrimming.None;
       TextBlock tcode = Ui.Mono(def.Id.ToUpperInvariant(), 9.5, Theme.Text3, false); tcode.Margin = new Thickness(0, 2, 0, 0); tcode.TextTrimming = TextTrimming.None;
       tmeta.Children.Add(tno); tmeta.Children.Add(tcode);
       tl.Children.Add(tile); tl.Children.Add(tmeta);
@@ -114,17 +118,29 @@ namespace QmModern {
         string actLabel = def.Id == "lock" ? "立即锁屏" : def.Id == "picker" ? "开始拾取" : def.Id == "ruler" ? "开始测量" : "开始录制";
         _actionBtn = Ui.Small(Ui.PrimaryBtn(actLabel, delegate { _win.StartTool(ToolId); }), 12.5, new Thickness(13, 5, 13, 5));
         _actionBtn.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(_actionBtn, def.Name + "：" + actLabel);
         Ui.Place(top, _actionBtn, 1, 0);
       } else {
         _sw = new ToggleButton();
         _sw.Style = (Style)Application.Current.FindResource("Switch");
         _sw.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(_sw, def.Name + " 开关");
+        AutomationProperties.SetHelpText(_sw, "切换 " + def.Name + " 运行状态");
         _sw.Click += delegate {
           if (_sync) return;
           if (_sw.IsChecked == true) _win.StartTool(ToolId);
           else _win.StopAllTools();
         };
         Ui.Place(top, _sw, 1, 0);
+        // 常规工具卡片本身也可 Tab 聚焦，Enter/Space 选中（不直接启动），方便纯键盘操作
+        Focusable = true;
+        KeyboardNavigation.SetIsTabStop(this, true);
+        AutomationProperties.SetName(this, "选择工具：" + def.Name);
+        KeyDown += delegate (object s, KeyEventArgs e) {
+          if (ReferenceEquals(e.OriginalSource, this) && (e.Key == Key.Enter || e.Key == Key.Space)) { _win.SelectTool(ToolId); e.Handled = true; }
+        };
+        GotKeyboardFocus += delegate { Sync(); };
+        LostKeyboardFocus += delegate { Sync(); };
       }
 
       // 第 1 行：标题
@@ -181,7 +197,7 @@ namespace QmModern {
           }));
           _params.Children.Add(ParamUi.SliderRow("点击间隔", 10, 500, Config.ClickerMs, 5, delegate (double v) {
             int ms = (int)v; return ms + " ms · " + (1000 / Math.Max(1, ms)) + " 次/秒";
-          }, delegate (double v) { Config.ClickerMs = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.ClickerMs = (int)v; Config.SaveDebounced(); }));
           break;
         }
         case "pager": {
@@ -192,7 +208,7 @@ namespace QmModern {
           }));
           _params.Children.Add(ParamUi.SliderRow("翻页间隔", 1, 30, Config.PagerSec, 1, delegate (double v) {
             return "每 " + (int)v + " 秒翻一页";
-          }, delegate (double v) { Config.PagerSec = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.PagerSec = (int)v; Config.SaveDebounced(); }));
           break;
         }
         case "repeat": {
@@ -204,7 +220,7 @@ namespace QmModern {
           }));
           _params.Children.Add(ParamUi.SliderRow("连发间隔", 10, 200, Config.RepeatMs, 5, delegate (double v) {
             return "每 " + (int)v + " ms";
-          }, delegate (double v) { Config.RepeatMs = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.RepeatMs = (int)v; Config.SaveDebounced(); }));
           break;
         }
         case "nosleep": {
@@ -216,10 +232,10 @@ namespace QmModern {
         case "pomodoro": {
           _params.Children.Add(ParamUi.SliderRow("专注时长", 5, 120, Config.PomoWork, 5, delegate (double v) {
             return (int)v + " 分钟";
-          }, delegate (double v) { Config.PomoWork = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.PomoWork = (int)v; Config.SaveDebounced(); }));
           _params.Children.Add(ParamUi.SliderRow("休息时长", 1, 30, Config.PomoBreak, 1, delegate (double v) {
             return (int)v + " 分钟";
-          }, delegate (double v) { Config.PomoBreak = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.PomoBreak = (int)v; Config.SaveDebounced(); }));
           break;
         }
         case "lock": {
@@ -229,7 +245,7 @@ namespace QmModern {
           break;
         }
         case "recorder": {
-          TextBlock t = Ui.Text("点击「开始录制」后记录鼠标点击与键盘按键；按 F9 结束并自动生成脚本、打开编辑器。F8 / F9 / F12 不会录进去。", 12, Theme.Text2);
+          TextBlock t = Ui.Text("点击「开始录制」后记录鼠标左/右键点击与键盘按键（不记录中键、滚轮与鼠标移动）；按 F9 结束并自动生成脚本、打开编辑器。F8 / F9 / F12 不会录进去。", 12, Theme.Text2);
           t.TextWrapping = TextWrapping.Wrap; t.TextTrimming = TextTrimming.None; t.LineHeight = 18;
           _params.Children.Add(t);
           break;
@@ -243,7 +259,7 @@ namespace QmModern {
         case "jiggle": {
           _params.Children.Add(ParamUi.SliderRow("挪动间隔", 10, 300, Config.JiggleSec, 5, delegate (double v) {
             return "每 " + (int)v + " 秒轻挪一次";
-          }, delegate (double v) { Config.JiggleSec = (int)v; Config.Save(); }));
+          }, delegate (double v) { Config.JiggleSec = (int)v; Config.SaveDebounced(); }));
           TextBlock tj = Ui.Text("只移动 1 像素再复位，不点击、不输入；检测到正在按鼠标键时会自动跳过。", 11.5, Theme.Text3);
           tj.TextWrapping = TextWrapping.Wrap; tj.TextTrimming = TextTrimming.None; tj.LineHeight = 17;
           _params.Children.Add(tj);
@@ -272,22 +288,27 @@ namespace QmModern {
         else _actionBtn.Content = active ? "录制中 · F9 停止" : "开始录制";
       }
       _status.Text = Engine.StatusText(ToolId);
-      _dot.Fill = active ? new SolidColorBrush(_def.Accent) : Ui.Alpha(Theme.Text2.Color, 0.45);
+      Color dotColor = active ? (Theme.IsHighContrast ? Theme.Emphasis.Color : _def.Accent) : Theme.Text2.Color;
+      _dot.Fill = active ? new SolidColorBrush(dotColor) : Ui.Alpha(Theme.Text2.Color, 0.45);
       _status.Foreground = active ? Theme.Text1 : Theme.Text2;
       _status.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
 
       bool sel = _win.SelectedTool == ToolId;
       Effect = null;
       if (active) {
-        Background = Ui.Alpha(Theme.Accent.Color, 0.10);
+        Background = Theme.IsHighContrast ? Theme.Bg1 : Ui.Alpha(Theme.Accent.Color, 0.10);
         BorderBrush = Theme.Accent;
         BorderThickness = new Thickness(1.5);
-        Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 2, Direction = 270, Opacity = 0.32, Color = Colors.Black };
+        if (!Theme.IsHighContrast) Effect = new DropShadowEffect { BlurRadius = 24, ShadowDepth = 2, Direction = 270, Opacity = 0.32, Color = Colors.Black };
       } else if (sel) {
         Background = Theme.Bg1;
         BorderBrush = Theme.Accent;
         BorderThickness = new Thickness(1);
-        Effect = new DropShadowEffect { BlurRadius = 20, ShadowDepth = 2, Direction = 270, Opacity = 0.24, Color = Colors.Black };
+        if (!Theme.IsHighContrast) Effect = new DropShadowEffect { BlurRadius = 20, ShadowDepth = 2, Direction = 270, Opacity = 0.24, Color = Colors.Black };
+      } else if (IsKeyboardFocusWithin) {
+        Background = Theme.Bg1;
+        BorderBrush = Theme.Accent;
+        BorderThickness = new Thickness(1.5);
       } else if (_hover) {
         Background = Theme.Bg1;
         BorderBrush = Theme.Border2;
@@ -310,7 +331,7 @@ namespace QmModern {
       hint.Orientation = Orientation.Horizontal; hint.VerticalAlignment = VerticalAlignment.Center;
       hint.Children.Add(Ui.KeyCap("F8"));
       TextBlock a = Ui.Text("启动 / 停止", 12, Theme.Text2); a.Margin = new Thickness(6, 0, 6, 0); a.TextTrimming = TextTrimming.None;
-      _selName = Ui.Text("", 12.5, Theme.Accent, false, true); _selName.TextTrimming = TextTrimming.None;
+      _selName = Ui.Text("", 12.5, Theme.Emphasis, false, true); _selName.TextTrimming = TextTrimming.None;
       TextBlock b = Ui.Text("　·　", 12, Theme.Text3); b.TextTrimming = TextTrimming.None;
       hint.Children.Add(a); hint.Children.Add(_selName); hint.Children.Add(b);
       hint.Children.Add(Ui.KeyCap("F9"));

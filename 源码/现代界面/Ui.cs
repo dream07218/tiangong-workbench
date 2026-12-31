@@ -107,10 +107,16 @@ namespace QmModern {
       return icon.Tag as Path;
     }
 
-    /// <summary>宝石色图标牌：柔和渐变底 + 同色系描边。</summary>
+    /// <summary>宝石色图标牌：柔和渐变底 + 同色系描边；高对比度模式下退化为系统色图标牌。</summary>
     public static Border Tile(string glyph, Color accent, double size, double glyphSize) {
       Border b = new Border();
       b.Width = size; b.Height = size; b.CornerRadius = new CornerRadius(Math.Max(7, Math.Min(12, size * 0.27)));
+      b.BorderThickness = new Thickness(1);
+      if (Theme.IsHighContrast) {
+        b.Background = Theme.Bg2; b.BorderBrush = Theme.Border2;
+        b.Child = Icon(glyph, glyphSize, Theme.Text1);
+        return b;
+      }
       LinearGradientBrush bg = new LinearGradientBrush {
         StartPoint = new Point(0, 0), EndPoint = new Point(1, 1),
         GradientStops = new GradientStopCollection {
@@ -120,19 +126,23 @@ namespace QmModern {
       };
       b.Background = bg;
       b.BorderBrush = new SolidColorBrush(Color.FromArgb(0x6E, accent.R, accent.G, accent.B));
-      b.BorderThickness = new Thickness(1);
       Color ink = Theme.IsDark ? Theme.Mix(accent, Colors.White, 0.30) : Theme.Mix(accent, Colors.Black, 0.15);
       b.Child = Icon(glyph, glyphSize, new SolidColorBrush(ink));
       return b;
     }
 
-    /// <summary>天工徽记：鎏金渐变印章 + 圆规（Lucide drafting-compass）。</summary>
+    /// <summary>天工徽记：鎏金渐变印章 + 圆规（Lucide drafting-compass）；高对比度模式改用系统色。</summary>
     public static FrameworkElement Logo(double size) {
       Border b = new Border();
       b.Width = size; b.Height = size; b.CornerRadius = new CornerRadius(Math.Max(5, size * 0.27));
+      b.BorderThickness = new Thickness(1);
+      if (Theme.IsHighContrast) {
+        b.Background = Theme.Bg2; b.BorderBrush = Theme.Border2;
+        b.Child = Icon("drafting-compass", size * 0.64, Theme.Text1);
+        return b;
+      }
       b.Background = Theme.LogoGrad;
       b.BorderBrush = Ui.Alpha(Colors.White, 0.22);
-      b.BorderThickness = new Thickness(1);
       b.Child = Icon("drafting-compass", size * 0.64, Theme.AccentText);
       return b;
     }
