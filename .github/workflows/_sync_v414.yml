@@ -1,0 +1,51 @@
+name: temporary-sync-v414
+
+on:
+  push:
+    paths:
+      - '.github/workflows/_sync_v414.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Download and extract v4.1.4 snapshot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'tg-sync-v4.1.4.zip'
+          Invoke-WebRequest -Uri 'https://aka.doubaocdn.com/s/pSRvVEV7KT' -OutFile $zip -UseBasicParsing
+          $h = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($h -ne '8b9472c2548cdf53eb771a89fefbe731807d450159a399af84d2973e2c22dad5') { throw "zip sha mismatch: $h" }
+          $ext = Join-Path $env:RUNNER_TEMP 'tg-sync-extract'
+          if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }
+          python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $zip $ext
+          python -c "import shutil,sys; shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)" $ext $PWD
+          Write-Host 'snapshot overlay complete'
+      - name: Deterministic rebuild and verify committed main app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./源码/现代界面/build-app.ps1
+          $h = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "rebuilt main sha=$h"
+          if ($h -ne '414554bd7248c456e00cf3bd10ab78d8c5bdc2b1eaf46b0cbc247f9b2bbc0c76') { throw 'main exe deterministic hash mismatch' }
+      - name: Commit and push snapshot
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git status --short
+          git commit -m 'release: sync v4.1.4 source, installer and docs'
+          git push origin HEAD:main
