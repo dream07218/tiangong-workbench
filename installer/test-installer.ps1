@@ -74,7 +74,7 @@ function Invoke-ExeCapture([string]$exe, [string[]]$arguments) {
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
   $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-  $psi.StandardErrorEncoding = [Text.Encoding]::GetEncoding(936)
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.CreateNoWindow = $true
   $p = [Diagnostics.Process]::Start($psi)
   $errTask = $p.StandardError.ReadToEndAsync()

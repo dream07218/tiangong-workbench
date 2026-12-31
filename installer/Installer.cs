@@ -264,7 +264,24 @@ namespace TianGongSetup
 
     static void SafeError(string message)
     {
-      try { Console.Error.WriteLine(message); } catch { }
+      try
+      {
+        // 被测试/CI 重定向时统一输出无 BOM UTF-8，避免英文系统控制台代码页把中文错误文案写成问号
+        if (Console.IsErrorRedirected)
+        {
+          byte[] bytes = Encoding.UTF8.GetBytes(message + Environment.NewLine);
+          using (Stream err = Console.OpenStandardError())
+          {
+            err.Write(bytes, 0, bytes.Length);
+            err.Flush();
+          }
+        }
+        else
+        {
+          Console.Error.WriteLine(message);
+        }
+      }
+      catch { }
     }
 
     // Windows 命令行/CRT 解析规则转义：含空白或引号时加引号，引号前反斜杠翻倍，结尾反斜杠翻倍
