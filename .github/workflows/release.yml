@@ -1,4 +1,4 @@
-# 天工工作台发布工作流：版本校验、确定性构建、自测、沙盒 E2E、可选签名与不可变发布（v4.1.0）
+# 天工工作台发布工作流：版本校验、确定性构建、自测、沙盒 E2E、可选签名与不可变发布（v4.1.0 最终版）
 name: Release Installer
 
 on:
@@ -66,7 +66,7 @@ jobs:
             Write-Host '检测到 TG_CERT_PFX_BASE64：构建后将使用 signtool 签名安装包。'
           } else {
             "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host '未配置 TG_CERT_PFX_BASE64：安装包保持未签名（不会生成或使用自签证书）。'
+            Write-Host '未配置 TG_CERT_PFX_BASE64：安装包保持未签名（不会生成或自签证书）。'
           }
 
       - name: Import code-signing certificate (optional)
@@ -227,9 +227,23 @@ jobs:
             (Join-Path $PWD "dist\TianGong-Workbench-v$v-winget.zip")
           )
           foreach ($a in $assets) { if (-not (Test-Path -LiteralPath $a)) { throw "缺少发布资产：$a" } }
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
           gh release create $tag @assets --target "${{ github.sha }}" --title "天工工作台 v$v" --notes-file (Join-Path $PWD 'dist\release-notes.md') --latest
-          if ($LASTEXITCODE -ne 0) { throw "gh release create 失败（退出码 $LASTEXITCODE）" }
-          gh release view $tag --json tagName,url,isLatest,assets | Out-Host
+          $createExit = $LASTEXITCODE
+          $viewOut = @(& gh release view $tag --json tagName,url,isLatest,assets 2>$null)
+          $viewExit = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+          if ($createExit -ne 0) {
+            $viewText = ($viewOut -join "`n")
+            if ($viewExit -eq 0 -and $viewText -match ('"tagName"\s*:\s*"' + [regex]::Escape($tag) + '"')) {
+              Write-Host "gh release create 返回退出码 $createExit，但 Release $tag 已实际创建，继续校验。"
+            } else {
+              throw "gh release create 失败（退出码 $createExit）"
+            }
+          }
+          if ($viewExit -eq 0) { $viewOut | ForEach-Object { Write-Host $_ } }
+          Write-Host "Release URL: https://github.com/dream07218/tiangong-workbench/releases/tag/$tag"
 
       - name: Remove temporary signing certificate
         if: always() && steps.signcfg.outputs.enabled == 'true'
