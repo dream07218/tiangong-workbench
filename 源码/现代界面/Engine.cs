@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -19,8 +20,13 @@ namespace QmModern {
   struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
   [StructLayout(LayoutKind.Sequential)]
   struct INPUT { public uint type; public INPUTUNION U; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct MSLLHOOKSTRUCT { public int ptX; public int ptY; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct W32MSG { public IntPtr hwnd; public uint message; public UIntPtr wParam; public IntPtr lParam; public uint time; public int ptX; public int ptY; }
 
   static class Native {
+    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
     [DllImport("user32.dll")]
@@ -40,6 +46,15 @@ namespace QmModern {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+    [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string lpModuleName);
+    [DllImport("user32.dll")] public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetMessage(out W32MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    [DllImport("user32.dll")] public static extern bool TranslateMessage(ref W32MSG lpMsg);
+    [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref W32MSG lpMsg);
 
     public static readonly int InputSize = Marshal.SizeOf(typeof(INPUT));
 
@@ -73,6 +88,16 @@ namespace QmModern {
       a[0].type = 0; a[0].U.mi.dwFlags = down;
       a[1].type = 0; a[1].U.mi.dwFlags = up;
       SendInput(2, a, InputSize);
+    }
+
+    /// <summary>发送鼠标滚轮事件（delta 正数向上滚，负数向下滚；Windows 每格 120）。</summary>
+    public static void SendWheel(int delta) {
+      if (delta == 0) return;
+      INPUT[] a = new INPUT[1];
+      a[0].type = 0;
+      a[0].U.mi.dwFlags = 0x0800u; // MOUSEEVENTF_WHEEL
+      a[0].U.mi.mouseData = unchecked((uint)delta);
+      SendInput(1, a, InputSize);
     }
   }
   #endregion
@@ -501,6 +526,18 @@ namespace QmModern {
       }
     }
 
+    /// <summary>关闭窗口时使用：停止 Q 脚本并等待脚本线程退出释放按住的按键；超时后由 Closed 兜底强制释放。</summary>
+    public static void StopAndWaitForScript(int timeoutMs) {
+      if (ActiveId != "qscript") return;
+      Thread t = _thread;
+      StopAll();
+      try { Win32ScriptHost.ForceReleaseAllHeldKeys(); } catch { }
+      if (t != null && t != Thread.CurrentThread) {
+        try { t.Join(Math.Max(1, timeoutMs)); } catch { }
+      }
+      try { Win32ScriptHost.ForceReleaseAllHeldKeys(); } catch { }
+    }
+
     static void Work(string id, int g) {
       Native.timeBeginPeriod(1);
       try {
@@ -700,6 +737,9 @@ namespace QmModern {
       for (int vk = 7; vk < 255; vk++) prev[vk] = (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
       bool prevL = (Native.GetAsyncKeyState(1) & 0x8000) != 0;
       bool prevR = (Native.GetAsyncKeyState(2) & 0x8000) != 0;
+      bool prevM = (Native.GetAsyncKeyState(4) & 0x8000) != 0;
+      ConcurrentQueue<int> wheelEvents = new ConcurrentQueue<int>();
+      WheelRecorder wheelRec = WheelRecorder.TryStart(wheelEvents);
       try {
         while (!Stop(g)) {
           for (int vk = 7; vk < 255; vk++) {
@@ -720,9 +760,19 @@ namespace QmModern {
             prevR = r;
             if (r) { int x, y; CursorPos(out x, out y); sess.RightClick(x, y); }
           }
+          bool m = (Native.GetAsyncKeyState(4) & 0x8000) != 0;
+          if (m != prevM) {
+            prevM = m;
+            if (m) { int x, y; CursorPos(out x, out y); sess.MiddleClick(x, y); }
+          }
+          int delta;
+          while (wheelEvents.TryDequeue(out delta)) sess.Wheel(delta);
           Thread.Sleep(4);
         }
       } finally {
+        if (wheelRec != null) { try { wheelRec.Dispose(); } catch { } }
+        int lateDelta;
+        while (wheelEvents.TryDequeue(out lateDelta)) sess.Wheel(lateDelta);
         RecorderOutcome outcome = new RecorderOutcome();
         try {
           sess.ReleaseHeldModifiers(); // 停止时仍按住的 Ctrl/Shift/Alt 等补 KeyUp，防止回放卡修饰键
@@ -752,6 +802,67 @@ namespace QmModern {
     static Color Hex(string h) { return (Color)ColorConverter.ConvertFromString(h); }
   }
 
+  /// <summary>低级鼠标钩子线程：捕获垂直滚轮 WM_MOUSEWHEEL，把带符号 delta 入队供录制线程写入脚本。</summary>
+  sealed class WheelRecorder : IDisposable {
+    readonly ConcurrentQueue<int> _queue;
+    Thread _thread;
+    uint _tid;
+    IntPtr _hook;
+    Native.LowLevelMouseProc _proc;
+    readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
+
+    WheelRecorder(ConcurrentQueue<int> queue) { _queue = queue; }
+
+    public static WheelRecorder TryStart(ConcurrentQueue<int> queue) {
+      try {
+        WheelRecorder wr = new WheelRecorder(queue);
+        Thread t = new Thread(wr.Loop);
+        t.IsBackground = true;
+        t.Name = "tg-wheel-hook";
+        wr._thread = t;
+        t.Start();
+        if (!wr._ready.Wait(800)) { wr.Dispose(); return null; }
+        if (wr._hook == IntPtr.Zero) { wr.Dispose(); return null; }
+        return wr;
+      } catch { return null; }
+    }
+
+    void Loop() {
+      try {
+        _tid = Native.GetCurrentThreadId();
+        _proc = HookProc;
+        _hook = Native.SetWindowsHookEx(14 /* WH_MOUSE_LL */, _proc, Native.GetModuleHandle(null), 0);
+        _ready.Set();
+        if (_hook == IntPtr.Zero) return;
+        W32MSG msg;
+        while (Native.GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {
+          Native.TranslateMessage(ref msg);
+          Native.DispatchMessage(ref msg);
+        }
+      } catch { try { _ready.Set(); } catch { } }
+      finally {
+        if (_hook != IntPtr.Zero) { try { Native.UnhookWindowsHookEx(_hook); } catch { } _hook = IntPtr.Zero; }
+      }
+    }
+
+    IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam) {
+      try {
+        if (nCode >= 0 && wParam.ToInt32() == 0x020A) {
+          MSLLHOOKSTRUCT hs = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+          int delta = (short)((hs.mouseData >> 16) & 0xFFFF);
+          if (delta != 0) _queue.Enqueue(delta);
+        }
+      } catch { }
+      return Native.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    public void Dispose() {
+      try { uint tid = _tid; if (tid != 0) Native.PostThreadMessage(tid, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero); } catch { }
+      try { if (_thread != null && _thread.IsAlive && _thread != Thread.CurrentThread) _thread.Join(1000); } catch { }
+      try { if (_hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; } } catch { }
+      try { _ready.Dispose(); } catch { }
+    }
+  }
   /// <summary>内置工具元数据与按键名称表。</summary>
   public static class Tools {
     public class Def { public string Id, Name, Desc, Glyph; public Color Accent; }

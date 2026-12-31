@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows;
@@ -104,6 +105,8 @@ namespace QmModern {
       Closing += delegate (object s, CancelEventArgs e) {
         if (!_skipClosePrompt && _editor != null && _page == "editor" && !_editor.TryLeave()) { e.Cancel = true; return; }
         if (Engine.ActiveId == "recorder") Engine.StopAndWaitForRecorder(3000);
+        // 关闭窗口前先停止正在运行的 Q 脚本并等待其释放按住的按键，避免脚本遗留按键处于按下状态
+        if (Engine.ActiveId == "qscript") Engine.StopAndWaitForScript(1500);
         Config.FlushPendingSave();
       };
       Loaded += OnLoaded;
@@ -119,6 +122,7 @@ namespace QmModern {
           }
         } catch { }
         Engine.StopAll();
+        try { Win32ScriptHost.ForceReleaseAllHeldKeys(); } catch { }
         Config.SaveFailed = null;
       };
     }
@@ -214,6 +218,48 @@ namespace QmModern {
     }
 
     const string DeletedBuiltinsFile = ".deleted-builtins";
+    const string SeedMapFile = ".tg-seeded.tsv";
+
+    static string Sha256Hex(string path) {
+      using (SHA256 sha = SHA256.Create())
+      using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+        byte[] h = sha.ComputeHash(fs);
+        StringBuilder sb = new StringBuilder(h.Length * 2);
+        for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+        return sb.ToString();
+      }
+    }
+
+    static Dictionary<string, string> ReadSeedMap(string dst) {
+      Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+      try {
+        string p = Path.Combine(dst, SeedMapFile);
+        if (!File.Exists(p)) return map;
+        foreach (string raw in File.ReadAllLines(p, Encoding.UTF8)) {
+          string line = raw ?? "";
+          int tab = line.IndexOf('\t');
+          if (tab <= 0 || tab >= line.Length - 1) continue;
+          string rel = line.Substring(0, tab).Replace('\\', '/').TrimStart('/');
+          string hash = line.Substring(tab + 1).Trim().ToLowerInvariant();
+          if (rel.Length > 0 && hash.Length == 64) map[rel] = hash;
+        }
+      } catch { }
+      return map;
+    }
+
+    static void SaveSeedMap(string dst, Dictionary<string, string> map) {
+      try {
+        Directory.CreateDirectory(dst);
+        List<string> keys = new List<string>(map.Keys);
+        keys.Sort(StringComparer.OrdinalIgnoreCase);
+        StringBuilder sb = new StringBuilder();
+        foreach (string k in keys) sb.Append(k).Append('\t').Append(map[k]).Append('\n');
+        string p = Path.Combine(dst, SeedMapFile);
+        string tmp = p + ".tmp";
+        File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+        if (File.Exists(p)) File.Replace(tmp, p, null); else File.Move(tmp, p);
+      } catch (Exception ex) { Program.Log("SeedScripts map save warn: " + ex.Message); }
+    }
 
     static HashSet<string> ReadDeletedBuiltins(string dst) {
       HashSet<string> set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -248,25 +294,50 @@ namespace QmModern {
     }
 
     static void SeedScripts(string src, string dst) {
-      SeedScriptsCore(src, dst, "", ReadDeletedBuiltins(dst));
+      Dictionary<string, string> map = ReadSeedMap(dst);
+      SeedScriptsCore(src, dst, "", ReadDeletedBuiltins(dst), map);
+      SaveSeedMap(dst, map);
     }
 
-    static void SeedScriptsCore(string src, string dst, string relBase, HashSet<string> deleted) {
+    /// <summary>
+    /// 全用户/回退脚本库播种内置脚本：
+    /// 目标不存在→复制并记录 SHA256；目标与模板一致→刷新记录；
+    /// 目标仍是上次播种的原样内容（记录哈希等于当前目标哈希）而模板已更新→覆盖更新；
+    /// 其余情况（用户改过或来源不明）→保留用户文件并移除记录，绝不覆盖用户修改。
+    /// </summary>
+    static void SeedScriptsCore(string src, string dst, string relBase, HashSet<string> deleted, Dictionary<string, string> seedMap) {
       if (!Directory.Exists(src)) return;
       Directory.CreateDirectory(dst);
       foreach (string file in Directory.GetFiles(src)) {
         string name = Path.GetFileName(file);
         string rel = relBase.Length > 0 ? relBase + "/" + name : name;
-        if (deleted != null && deleted.Contains(rel)) continue; // 用户已删除的内置脚本，不再复制复活
+        if (deleted != null && deleted.Contains(rel)) { seedMap.Remove(rel); continue; } // 用户已删除的内置脚本，不再复制复活
         string target = Path.Combine(dst, name);
-        if (File.Exists(target)) continue; // 不覆盖用户已修改的同名脚本
-        try { File.Copy(file, target); } catch (Exception ex) { Program.Log("SeedScripts skip " + name + ": " + ex.Message); }
+        try {
+          string srcHash = Sha256Hex(file);
+          if (File.Exists(target)) {
+            string dstHash = Sha256Hex(target);
+            if (string.Equals(srcHash, dstHash, StringComparison.OrdinalIgnoreCase)) { seedMap[rel] = srcHash; continue; }
+            string seededHash;
+            if (seedMap.TryGetValue(rel, out seededHash) && string.Equals(seededHash, dstHash, StringComparison.OrdinalIgnoreCase)) {
+              File.SetAttributes(target, FileAttributes.Normal);
+              File.Copy(file, target, true);
+              seedMap[rel] = srcHash;
+              Program.Log("SeedScripts 更新内置脚本: " + rel);
+            } else {
+              seedMap.Remove(rel); // 用户修改过的脚本保留，并取消播种跟踪
+            }
+          } else {
+            File.Copy(file, target);
+            seedMap[rel] = srcHash;
+          }
+        } catch (Exception ex) { Program.Log("SeedScripts skip " + name + ": " + ex.Message); }
       }
       foreach (string sub in Directory.GetDirectories(src)) {
         string name = Path.GetFileName(sub);
         if (name.Equals("_回收站", StringComparison.OrdinalIgnoreCase)) continue;
         string relDir = relBase.Length > 0 ? relBase + "/" + name : name;
-        try { SeedScriptsCore(sub, Path.Combine(dst, name), relDir, deleted); } catch (Exception ex) { Program.Log("SeedScripts sub warn: " + ex.Message); }
+        try { SeedScriptsCore(sub, Path.Combine(dst, name), relDir, deleted, seedMap); } catch (Exception ex) { Program.Log("SeedScripts sub warn: " + ex.Message); }
       }
     }
 
@@ -656,10 +727,14 @@ namespace QmModern {
       if (stripped.Length == 0) return null;
       bool runApp = Regex.IsMatch(stripped, @"\bRunApp\b", RegexOptions.IgnoreCase);
       bool shellObj = Regex.IsMatch(stripped, @"\bCreateObject\b|\bWScript\.Shell\b", RegexOptions.IgnoreCase);
-      if (!runApp && !shellObj) return null;
+      bool fileObj = Regex.IsMatch(stripped, @"\bPlugin\.File\b|\bFile(Read|Write|Append|Delete|MakeDir)\b", RegexOptions.IgnoreCase);
+      bool winObj = Regex.IsMatch(stripped, @"\bPlugin\.Window\b", RegexOptions.IgnoreCase);
+      if (!runApp && !shellObj && !fileObj && !winObj) return null;
       string risks = "";
       if (runApp) risks += "· RunApp：启动外部程序\n";
       if (shellObj) risks += "· CreateObject / WScript.Shell：可执行系统命令或修改注册表\n";
+      if (fileObj) risks += "· Plugin.File / File*：可读写、创建或删除本地文件\n";
+      if (winObj) risks += "· Plugin.Window：可查找、移动、激活或关闭其他窗口\n";
       return risks.TrimEnd('\n');
     }
 
@@ -683,7 +758,9 @@ namespace QmModern {
         string name = ScriptLib.DisplayName(ScriptDir, path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
-        StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey, QInterpreter.VarsFromDoc(doc));
+        string runDir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(runDir)) runDir = ScriptDir;
+        StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, runDir, stopKey, QInterpreter.VarsFromDoc(doc));
       } catch (Exception ex) {
         Program.Log("RunScriptFile fail: " + ex.Message);
         QDialogs.Message("无法运行脚本：" + ex.Message);
