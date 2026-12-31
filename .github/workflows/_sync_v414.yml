@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-v414
+  cancel-in-progress: true
+
 jobs:
   sync:
     runs-on: windows-latest
@@ -24,7 +28,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
           $zip = Join-Path $env:RUNNER_TEMP 'tg-sync-v4.1.4.zip'
-          Invoke-WebRequest -Uri 'https://aka.doubaocdn.com/s/pSRvVEV7KT' -OutFile $zip -UseBasicParsing
+          & curl.exe -L --fail --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 -sS -o $zip 'https://aka.doubaocdn.com/s/pSRvVEV7KT'
+          $crc = $LASTEXITCODE
+          Write-Host "curl rc=$crc zip_size=$((Get-Item -LiteralPath $zip -ErrorAction SilentlyContinue).Length)"
+          if ($crc -ne 0) { throw "curl failed rc=$crc" }
           $h = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($h -ne '8b9472c2548cdf53eb771a89fefbe731807d450159a399af84d2973e2c22dad5') { throw "zip sha mismatch: $h" }
           $ext = Join-Path $env:RUNNER_TEMP 'tg-sync-extract'
@@ -55,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git add failed rc=$LASTEXITCODE" }
           Write-Host '--- staged ---'
           git status --short
-          git diff --cached --stat | Select-Object -Last 30
+          git diff --cached --stat | Select-Object -Last 40
           git commit -m 'release: sync v4.1.4 source, installer and docs'
           $rc = $LASTEXITCODE
           Write-Host "git commit rc=$rc"
