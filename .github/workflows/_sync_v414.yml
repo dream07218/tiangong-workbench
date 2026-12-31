@@ -22,18 +22,18 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - name: Download and extract v4.1.4 snapshot
+      - name: Download and extract compact v4.1.4 snapshot
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $zip = Join-Path $env:RUNNER_TEMP 'tg-sync-v4.1.4.zip'
-          & curl.exe -L --fail --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 -sS -o $zip 'https://aka.doubaocdn.com/s/pSRvVEV7KT'
+          $zip = Join-Path $env:RUNNER_TEMP 'tg-sync-v4.1.4-min.zip'
+          & curl.exe -L --fail --retry 2 --retry-delay 2 --connect-timeout 20 --max-time 150 -sS -o $zip 'https://litter.catbox.moe/qo80he.zip'
           $crc = $LASTEXITCODE
           Write-Host "curl rc=$crc zip_size=$((Get-Item -LiteralPath $zip -ErrorAction SilentlyContinue).Length)"
           if ($crc -ne 0) { throw "curl failed rc=$crc" }
           $h = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($h -ne '8b9472c2548cdf53eb771a89fefbe731807d450159a399af84d2973e2c22dad5') { throw "zip sha mismatch: $h" }
+          if ($h -ne 'a8577398ae432bf0de4ebcdeccbe3f7a8b5ef8481bdc8e48823d891dd75bfb67') { throw "zip sha mismatch: $h" }
           $ext = Join-Path $env:RUNNER_TEMP 'tg-sync-extract'
           if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }
           python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" $zip $ext
