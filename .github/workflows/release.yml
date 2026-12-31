@@ -1,4 +1,4 @@
-# 天工工作台发布工作流：版本校验、确定性构建、自测、沙盒 E2E、可选签名与不可变发布
+# 天工工作台发布工作流：版本校验、确定性构建、自测、沙盒 E2E、可选签名与不可变发布（v4.1.0）
 name: Release Installer
 
 on:
@@ -197,9 +197,11 @@ jobs:
           $tagExists = (@(git tag --list $tag).Count -gt 0)
           $prevNative = $PSNativeCommandUseErrorActionPreference
           $PSNativeCommandUseErrorActionPreference = $false
-          gh release view $tag *> $null
-          $relExists = ($LASTEXITCODE -eq 0)
+          $existingReleases = @(& gh release list --limit 200 --json tagName --jq '.[].tagName' 2>$null)
+          $listExit = $LASTEXITCODE
           $PSNativeCommandUseErrorActionPreference = $prevNative
+          if ($listExit -ne 0) { throw "gh release list 失败（退出码 $listExit）" }
+          $relExists = ($existingReleases -contains $tag)
           Write-Host "tag=$tag tagExists=$tagExists releaseExists=$relExists"
           if ($tagExists -or $relExists) {
             "publish=false" >> $env:GITHUB_OUTPUT
