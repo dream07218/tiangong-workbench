@@ -14,8 +14,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: main
+          fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download and apply repository snapshot
@@ -56,14 +58,26 @@ jobs:
           PY
 
       - name: Commit and push snapshot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -x
           git config user.name 'tiangong-release-bot'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git config core.quotepath false
           git add -A
-          if git diff --cached --quiet; then
-            echo 'no changes'
-          else
-            git commit -m 'chore: sync v4.1.1 sources, docs, scripts and binaries'
-            git push origin HEAD:main
-          fi
+          git status --short | head -40
+          git commit -m 'chore: sync v4.1.1 sources, docs, scripts and binaries' | tee /tmp/commit.log
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin HEAD:main 2>&1 | tee /tmp/push.log
+          rc=${PIPESTATUS[0]}
+          {
+            echo '### sync diagnostics'
+            echo '```'
+            cat /tmp/commit.log || true
+            cat /tmp/push.log || true
+            git log --oneline -3
+            echo "push_rc=$rc"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
