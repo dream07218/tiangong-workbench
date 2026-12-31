@@ -55,6 +55,29 @@ function Get-GbkText([string]$path) {
   return [IO.File]::ReadAllText($path, [Text.Encoding]::GetEncoding(936))
 }
 
+# 部分 CI runner 的 %TEMP% 是 8.3 短路径（RUNNER~1），比较注册表 InstallLocation 前统一展开为长路径。
+if (-not ('TgNativePath' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TgNativePath {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
+  public static string Long(string path) {
+    if (string.IsNullOrEmpty(path)) return path;
+    StringBuilder sb = new StringBuilder(1024);
+    uint n = GetLongPathName(path, sb, (uint)sb.Capacity);
+    return n > 0 ? sb.ToString(0, (int)n) : path;
+  }
+}
+'@
+}
+function Get-LongPath([string]$path) {
+  if ([string]::IsNullOrEmpty($path)) { return $path }
+  return [TgNativePath]::Long($path)
+}
+
 try {
   # 清理可能残留的测试注册表键
   if (Test-Path -LiteralPath $testReg) { Remove-Item -LiteralPath $testReg -Recurse -Force }
@@ -76,7 +99,8 @@ try {
   $reg = Get-ItemProperty -LiteralPath "$testReg\Uninstall" -ErrorAction SilentlyContinue
   $modifyOk = $reg.ModifyPath -and ($reg.ModifyPath -like '*--repair-ui*')
   $noLegacyFlags = ($null -eq $reg.PSObject.Properties['NoModify']) -and ($null -eq $reg.PSObject.Properties['NoRepair'])
-  Check '注册表记录版本/位置/修复入口' ($reg -and $reg.DisplayVersion -eq $ver -and $reg.InstallLocation -eq $app1 -and $modifyOk -and $noLegacyFlags) "ver=$($reg.DisplayVersion)"
+  $locationOk = ((Get-LongPath $reg.InstallLocation).TrimEnd('\') -ieq (Get-LongPath $app1).TrimEnd('\'))
+  Check '注册表记录版本/位置/修复入口' ($reg -and $reg.DisplayVersion -eq $ver -and $locationOk -and $modifyOk -and $noLegacyFlags) "ver=$($reg.DisplayVersion) loc=$($reg.InstallLocation)"
   $logPath = Join-Path $sandbox 'logs\setup.log'
   Check '日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
   $st = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest1.txt')
