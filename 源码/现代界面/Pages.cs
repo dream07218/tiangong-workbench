@@ -20,6 +20,12 @@ namespace QmModern {
 
   #region 参数控件
   public static class ParamUi {
+    /// <summary>滑块按步进吸附：方向键微调、拖拽、点击轨道都落在整数步进上，避免任意小数被取整后与配置不一致。</summary>
+    public static void ConfigureSnap(Slider s, double step) {
+      if (s == null) return;
+      s.SmallChange = step; s.LargeChange = step; s.TickFrequency = step; s.IsSnapToTickEnabled = true;
+    }
+
     public static StackPanel SliderRow(string label, double min, double max, double val, double step, Func<double, string> fmt, Action<double> onChange) {
       StackPanel sp = new StackPanel();
       sp.Margin = new Thickness(0, 0, 0, 8);
@@ -33,7 +39,8 @@ namespace QmModern {
       Ui.Place(head, lb, 0, 0); Ui.Place(head, vb, 1, 0);
       Slider s = new Slider();
       s.Style = (Style)Application.Current.FindResource("SliderModern");
-      s.Minimum = min; s.Maximum = max; s.Value = val; s.SmallChange = step; s.LargeChange = step; s.TickFrequency = step;
+      s.Minimum = min; s.Maximum = max; s.Value = val;
+      ConfigureSnap(s, step);
       AutomationProperties.SetName(s, label);
       AutomationProperties.SetHelpText(s, label + " 滑块，可用左右方向键微调");
       s.ValueChanged += delegate {

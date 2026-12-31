@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using Microsoft.Win32;
 
@@ -718,6 +722,186 @@ namespace QmModern {
           try { Directory.Delete(cfgDir, true); } catch { }
         }
       } catch (Exception ex) { Check("Config.Save 失败通知与恢复测试", false, ex.ToString()); }
+
+      // 18. 第八轮专家复审 12 项回归
+      // 18.1 单行 If：冒号归属 Then 子句、Else、嵌套、Call/Set/Goto/EndScript、条件分支内 Dim 仍为局部
+      try {
+        MockScriptHost ih = new MockScriptHost();
+        string inlineCode =
+          "a = 0\nb = 0\n" +
+          "If False Then a = 1 : b = 2\n" +
+          "TracePrint a * 10 + b\n" +
+          "If True Then a = 3 : b = 4\n" +
+          "TracePrint a * 10 + b\n" +
+          "If False Then a = 5 Else a = 6\n" +
+          "TracePrint a\n" +
+          "If False Then a = 7 Else a = 8 : b = 9\n" +
+          "TracePrint a * 10 + b\n" +
+          "If True Then If False Then a = 1 Else a = 2\n" +
+          "TracePrint a\n" +
+          "g = 0\n" +
+          "If True Then Call Bump()\n" +
+          "TracePrint g\n" +
+          "If True Then Set a = 11\n" +
+          "TracePrint a\n" +
+          "If True Then GoTo Hit\n" +
+          "a = 99\n" +
+          "REM Hit\n" +
+          "TracePrint a\n" +
+          "If False Then GoTo Hit\n" +
+          "If True Then EndScript\n" +
+          "TracePrint 999\n" +
+          "Sub Bump()\n  g = g + 1\nEnd Sub";
+        string ist = RunCode(inlineCode, ih, 500, 1);
+        string iexp = "Trace:0 ; Trace:34 ; Trace:6 ; Trace:89 ; Trace:2 ; Trace:1 ; Trace:11 ; Trace:11";
+        bool iok = ist == "OK" && JoinActs(ih, 10) == iexp;
+        Check("单行 If：冒号归属/Else/嵌套/Call/Set/Goto/EndScript 解析与执行", iok, ist + " :: " + JoinActs(ih, 10));
+
+        MockScriptHost dh = new MockScriptHost();
+        string dimCode = "x = 10\nCall S(False)\nTracePrint x\nCall S(True)\nTracePrint x\nSub S(flag)\n  If flag Then Dim x\n  x = 5\nEnd Sub";
+        string dst = RunCode(dimCode, dh, 200, 1);
+        bool dok = dst == "OK" && JoinActs(dh, 2) == "Trace:10 ; Trace:10";
+        Check("解释器：未执行分支里的 Dim 也预声明为局部变量，不污染全局", dok, dst + " :: " + JoinActs(dh, 2));
+      } catch (Exception ex) { Check("单行 If / 条件 Dim 局部变量", false, ex.ToString()); }
+
+      // 18.2 UserVar 数字输入校验
+      try {
+        MethodInfo numMi = typeof(EditorPage).GetMethod("IsValidNumberText", BindingFlags.NonPublic | BindingFlags.Static);
+        Func<string, bool> validNum = delegate(string s) { return numMi != null && (bool)numMi.Invoke(null, new object[] { s }); };
+        bool numOk = numMi != null && validNum("100") && validNum("-5") && validNum("0.5") && validNum("1e3") && validNum("+2.5e-2")
+          && !validNum("5 6") && !validNum("abc") && !validNum("") && !validNum("1,000") && !validNum("NaN") && !validNum("Infinity") && !validNum("1e");
+        Check("UserVar 数字校验：接受有效数值，拒绝空格分隔/字母/NaN/Infinity", numOk,
+          "100=" + validNum("100") + " 5space6=" + validNum("5 6") + " nan=" + validNum("NaN"));
+      } catch (Exception ex) { Check("UserVar 数字校验", false, ex.ToString()); }
+
+      // 18.3 录制延迟累积：过短间隔不推进基准时间
+      try {
+        Type msType = typeof(MacroSession);
+        FieldInfo lastField = msType.GetField("_lastMs", BindingFlags.NonPublic | BindingFlags.Instance);
+        MethodInfo pushMi = msType.GetMethod("PushDelay", BindingFlags.NonPublic | BindingFlags.Instance);
+        MacroSession s1 = new MacroSession();
+        lastField.SetValue(s1, 0.0);
+        pushMi.Invoke(s1, new object[] { 100.0 }); // 首动作前 <500ms 仅重置基准
+        bool firstReset = s1.Lines.Count == 0 && Math.Abs((double)lastField.GetValue(s1) - 100.0) < 0.001;
+        s1.Lines.Add("KeyPress 65,1"); // 与 KeyDown 一致：PushDelay 后立即写入首个动作
+        pushMi.Invoke(s1, new object[] { 220.0 }); // 120ms 写入 Delay
+        MacroSession s2 = new MacroSession();
+        s2.Lines.Add("KeyPress 66,1"); // 模拟已有首个动作
+        lastField.SetValue(s2, 1000.0);
+        pushMi.Invoke(s2, new object[] { 1010.0 }); // 10ms 跳过，不推进
+        pushMi.Invoke(s2, new object[] { 1035.0 }); // 累计 35ms
+        pushMi.Invoke(s2, new object[] { 1045.0 }); // 10ms 跳过，不推进
+        pushMi.Invoke(s2, new object[] { 1060.0 }); // 累计 25ms
+        string s2Lines = string.Join(" / ", s2.Lines.ToArray());
+        bool recOk = lastField != null && pushMi != null && firstReset && s1.Lines.Count == 2 && s1.Lines[1] == "Delay 120"
+          && s2.Lines.Count == 3 && s2.Lines[1] == "Delay 35" && s2.Lines[2] == "Delay 25";
+        Check("宏录制：快速动作不推进延迟基准，累计间隔保留不压缩", recOk,
+          "firstReset=" + firstReset + " s1=" + string.Join(" / ", s1.Lines.ToArray()) + " s2=" + s2Lines);
+      } catch (Exception ex) { Check("宏录制延迟基准", false, ex.ToString()); }
+
+      // 18.4 脚本库递归扫描（含子目录，跳过 _回收站）
+      try {
+        string lroot = Path.Combine(Path.GetTempPath(), "tg_scriptlib_" + Guid.NewGuid().ToString("N"));
+        string[] ldirs = new string[] {
+          lroot, Path.Combine(lroot, "子目录"), Path.Combine(lroot, "子目录", "深层"),
+          Path.Combine(lroot, "子目录", "_回收站"), Path.Combine(lroot, "_回收站")
+        };
+        foreach (string d in ldirs) Directory.CreateDirectory(d);
+        string header = "[General]\r\nDescription=递归扫描测试\r\nSyntaxVersion=2\r\n[Repeat]\r\nType=0\r\nNumber=1\r\n[Comment]\r\n[Script]\r\nTracePrint 1\r\n";
+        string fAlpha = Path.Combine(lroot, "alpha.Q");
+        string fBeta = Path.Combine(lroot, "子目录", "beta.Q");
+        string fGamma = Path.Combine(lroot, "子目录", "深层", "gamma.Q");
+        string[] lfiles = new string[] {
+          fAlpha, fBeta, fGamma,
+          Path.Combine(lroot, "子目录", "_回收站", "skip1.Q"),
+          Path.Combine(lroot, "_回收站", "skip2.Q")
+        };
+        foreach (string f in lfiles) File.WriteAllText(f, header, new UTF8Encoding(false));
+        List<ScriptItem> got = ScriptLib.Scan(lroot);
+        List<string> gnames = new List<string>();
+        foreach (ScriptItem it in got) gnames.Add(it.Name);
+        gnames.Sort(StringComparer.OrdinalIgnoreCase);
+        bool libOk = got.Count == 3 && gnames.Count == 3
+          && gnames[0] == "alpha" && gnames[1] == "子目录\\beta" && gnames[2] == "子目录\\深层\\gamma"
+          && ScriptLib.ScriptFiles(lroot).Count == 3
+          && ScriptLib.DisplayName(lroot, fBeta) == "子目录\\beta";
+        Check("脚本库：递归扫描子目录并跳过 _回收站，显示名保持唯一", libOk,
+          "count=" + got.Count + " names=" + string.Join(" | ", gnames.ToArray()));
+        try { Directory.Delete(lroot, true); } catch { }
+      } catch (Exception ex) { Check("脚本库递归扫描", false, ex.ToString()); }
+
+      // 18.5 RunCommand(wait)：ShellExecuteEx STA 等待真实退出码、可停止、失败报错
+      try {
+        string cmdExe = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        Win32ScriptHost rwh = new Win32ScriptHost(delegate { return false; });
+        int rcode = rwh.RunCommand("\"" + cmdExe + "\" /c \"exit /b 7\"", true, 0);
+        Stopwatch sw = Stopwatch.StartNew();
+        Win32ScriptHost swh = new Win32ScriptHost(delegate { return sw.ElapsedMilliseconds >= 180; });
+        bool stopCaught = false;
+        try { swh.RunCommand("\"" + cmdExe + "\" /c \"ping -n 3 127.0.0.1 >nul\"", true, 0); }
+        catch (QStopException) { stopCaught = true; }
+        double stopElapsed = sw.Elapsed.TotalMilliseconds;
+        bool failCaught = false; string failMsg = "";
+        try { rwh.RunCommand("\"" + Path.Combine(Path.GetTempPath(), "tg_missing_" + Guid.NewGuid().ToString("N") + ".exe") + "\"", true, 0); }
+        catch (InvalidOperationException ex) { failMsg = ex.Message; failCaught = ex.Message.Contains("启动程序失败"); }
+        Check("RunCommand(wait)：等待并读取真实退出码 / 可停止 / 不存在文件报错",
+          rcode == 7 && stopCaught && stopElapsed < 3000 && failCaught,
+          "rc=" + rcode + " stop=" + stopCaught + " ms=" + ((int)stopElapsed).ToString() + " fail=" + failMsg);
+      } catch (Exception ex) { Check("RunCommand(wait) 等待退出码", false, ex.ToString()); }
+
+      // 18.6 滑块步进吸附
+      try {
+        Slider sl = new Slider();
+        ParamUi.ConfigureSnap(sl, 5);
+        bool snapOk = sl.IsSnapToTickEnabled && Math.Abs(sl.SmallChange - 5) < 0.0001 && Math.Abs(sl.LargeChange - 5) < 0.0001 && Math.Abs(sl.TickFrequency - 5) < 0.0001;
+        Check("滑块步进吸附：SmallChange/LargeChange/TickFrequency 同步并启用 IsSnapToTickEnabled", snapOk,
+          "snap=" + sl.IsSnapToTickEnabled + " step=" + sl.TickFrequency);
+      } catch (Exception ex) { Check("滑块步进吸附", false, ex.ToString()); }
+
+      // 18.7 高对比度热切换：动态图标牌/徽记重绘并可恢复
+      try {
+        bool origHc = Theme.IsHighContrast;
+        Theme.IsHighContrast = false;
+        Border t = Ui.Tile("play", Color.FromRgb(231, 183, 92), 32, 16);
+        Border lg = (Border)Ui.Logo(28);
+        bool preOk = t.Background is LinearGradientBrush && ReferenceEquals(lg.Background, Theme.LogoGrad);
+        Theme.IsHighContrast = true;
+        Ui.RefreshDynamicVisuals();
+        bool hcOk = ReferenceEquals(t.Background, Theme.Bg2) && ReferenceEquals(lg.Background, Theme.Bg2);
+        Theme.IsHighContrast = false;
+        Ui.RefreshDynamicVisuals();
+        bool backOk = t.Background is LinearGradientBrush && ReferenceEquals(lg.Background, Theme.LogoGrad);
+        Theme.IsHighContrast = origHc;
+        Ui.RefreshDynamicVisuals();
+        Check("高对比度热切换：Ui.RefreshDynamicVisuals 重绘图标牌/徽记并支持恢复", preOk && hcOk && backOk,
+          "pre=" + preOk + " hc=" + hcOk + " back=" + backOk);
+      } catch (Exception ex) { Check("高对比度热切换重绘", false, ex.ToString()); }
+
+      // 18.8 多屏混合 DPI：虚拟屏幕物理像素矩形可用且覆盖主屏原点
+      try {
+        int vx, vy, vcx, vcy;
+        bool vok = ScreenOverlayNative.GetVirtualRect(out vx, out vy, out vcx, out vcy);
+        bool boundsOk = vok && vcx > 0 && vcy > 0 && vx <= 0 && vy <= 0 && vx + vcx > 0 && vy + vcy > 0;
+        Check("多屏混合 DPI：按物理像素读取虚拟屏幕矩形（覆盖主屏原点）", boundsOk,
+          "x=" + vx + " y=" + vy + " w=" + vcx + " h=" + vcy);
+      } catch (Exception ex) { Check("多屏混合 DPI 虚拟屏幕矩形", false, ex.ToString()); }
+
+      // 18.9 编辑器变量面板焦点查找：DropList ComboBox 同样按 Tag 命中
+      try {
+        StackPanel vp = new StackPanel();
+        StackPanel blk = new StackPanel();
+        ComboBox cb = new ComboBox();
+        cb.Tag = "mode";
+        blk.Children.Add(cb);
+        vp.Children.Add(blk);
+        FrameworkElement found = EditorPage.FindVarControlIn(vp, "mode");
+        TextBox tbm = new TextBox(); tbm.Tag = "count";
+        blk.Children.Add(tbm);
+        FrameworkElement found2 = EditorPage.FindVarControlIn(vp, "count");
+        bool fcOk = ReferenceEquals(found, cb) && ReferenceEquals(found2, tbm) && EditorPage.FindVarControlIn(vp, "none") == null;
+        Check("变量面板焦点恢复：TextBox 与 DropList ComboBox 均可按 Tag 找回", fcOk,
+          "combo=" + (found != null) + " text=" + (found2 != null));
+      } catch (Exception ex) { Check("变量面板焦点恢复查找", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);

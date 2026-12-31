@@ -25,7 +25,8 @@ namespace QmModern {
     void PushDelay(double now) {
       double d = now - _lastMs;
       if (Lines.Count == 0 && d < 500) { _lastMs = now; return; }
-      if (d < MinDelayMs) { _lastMs = now; return; }
+      // 小于阈值的零碎时间不写 Delay，但也不推进基准时间：累积到下一次动作，避免快速操作被系统性压缩
+      if (d < MinDelayMs) return;
       double cap = Lines.Count == 0 ? MaxFirstDelayMs : MaxDelayMs;
       if (d > cap) d = cap;
       Lines.Add("Delay " + ((int)Math.Round(d)).ToString());

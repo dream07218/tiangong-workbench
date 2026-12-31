@@ -549,6 +549,8 @@ namespace QmModern {
       string[] names = new string[] { "Bg0", "SideBg", "Bg1", "Bg2", "Bg3", "Border1", "Border2", "Text1", "Text2", "Text3",
         "Accent", "AccentHover", "AccentSoft", "AccentText", "Emphasis", "Success", "Danger", "Warn", "Hover", "ScrollThumb", "RowHover", "KeyBg", "TitleBg", "TitleFg", "TitleDim" };
       for (int i = 0; i < all.Length; i++) r[names[i]] = new SolidColorBrush(all[i].Color);
+      // 图标牌/徽记在创建时按高对比度或深浅色选择过配色，切换后重新绘制
+      try { Ui.RefreshDynamicVisuals(); } catch { }
     }
 
     static void UpdateGradient(LinearGradientBrush g, Color accent, bool dark) {

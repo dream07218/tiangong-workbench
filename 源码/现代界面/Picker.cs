@@ -4,11 +4,67 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace QmModern {
+  /// <summary>全屏覆盖层窗口的实体像素定位：用 Win32 SetWindowPos 按虚拟屏幕物理像素铺满所有显示器，
+  /// 避免 SystemParameters.VirtualScreen*（DIP）与 GetCursorPos（物理像素）在混合 DPI 多屏下混算。</summary>
+  public static class ScreenOverlayNative {
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    public const int WM_DPICHANGED = 0x02E0;
+    public const int WM_DISPLAYCHANGE = 0x007E;
+
+    public static bool GetVirtualRect(out int x, out int y, out int cx, out int cy) {
+      x = y = cx = cy = 0;
+      try {
+        x = GetSystemMetrics(76); y = GetSystemMetrics(77);
+        cx = GetSystemMetrics(78); cy = GetSystemMetrics(79);
+      } catch { return false; }
+      return cx > 0 && cy > 0;
+    }
+
+    public static void ForceFullVirtual(Window w) {
+      if (w == null) return;
+      try {
+        IntPtr h = new WindowInteropHelper(w).Handle;
+        if (h == IntPtr.Zero) return;
+        int x, y, cx, cy;
+        if (!GetVirtualRect(out x, out y, out cx, out cy)) return;
+        SetWindowPos(h, new IntPtr(-1), x, y, cx, cy, 0x0040);
+      } catch { }
+    }
+
+    /// <summary>窗口初始化时挂钩 DPI/显示变更，并立即与空闲时按物理虚拟屏幕重设边界。</summary>
+    public static void AttachFullVirtual(Window w) {
+      if (w == null) return;
+      try {
+        w.SourceInitialized += delegate {
+          try {
+            HwndSource src = HwndSource.FromHwnd(new WindowInteropHelper(w).Handle);
+            if (src != null) {
+              src.AddHook(delegate (IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
+                if (msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE) {
+                  w.Dispatcher.BeginInvoke(new Action(delegate { if (w.IsLoaded) { ForceFullVirtual(w); w.UpdateLayout(); } }), DispatcherPriority.Loaded);
+                }
+                return IntPtr.Zero;
+              });
+            }
+          } catch { }
+        };
+      } catch { }
+    }
+
+    public static void ForceFullVirtualDeferred(Window w) {
+      ForceFullVirtual(w);
+      try { w.UpdateLayout(); } catch { }
+      w.Dispatcher.BeginInvoke(new Action(delegate { if (w.IsLoaded) { ForceFullVirtual(w); w.UpdateLayout(); } }), DispatcherPriority.Loaded);
+    }
+  }
+
   public class PickResult {
     public bool Copied;
     public bool ColorMode;
@@ -153,13 +209,21 @@ namespace QmModern {
         try {
           if (Application.Current != null && Application.Current.MainWindow != null && Application.Current.MainWindow.IsVisible && !ReferenceEquals(Application.Current.MainWindow, this)) Owner = Application.Current.MainWindow;
         } catch { }
+        ScreenOverlayNative.ForceFullVirtualDeferred(this);
         LayoutHint();
         int x, y;
-        if (PickerNative.GetCursor(out x, out y)) { _px = x; _py = y; }
-        UpdateAt(_px, _py, ActualWidth / 2, ActualHeight / 2);
+        if (PickerNative.GetCursor(out x, out y)) {
+          _px = x; _py = y;
+          Point sp = new Point(x, y);
+          try { Point dip = _canvas.PointFromScreen(sp); UpdateAt(x, y, dip.X, dip.Y); }
+          catch { UpdateAt(x, y, ActualWidth / 2, ActualHeight / 2); }
+        } else {
+          UpdateAt(_px, _py, ActualWidth / 2, ActualHeight / 2);
+        }
         Activate();
         Focus();
       };
+      ScreenOverlayNative.AttachFullVirtual(this);
       SizeChanged += delegate { LayoutHint(); };
       MouseMove += delegate (object s, MouseEventArgs e) { Update(e.GetPosition(_canvas)); };
       MouseLeftButtonDown += delegate { CopyCoord(); };
@@ -187,9 +251,15 @@ namespace QmModern {
 
     void Update(Point dip) {
       int x, y;
-      if (!PickerNative.GetCursor(out x, out y) || x == 0 && y == 0) {
-        x = (int)Math.Round(Left + dip.X);
-        y = (int)Math.Round(Top + dip.Y);
+      if (!PickerNative.GetCursor(out x, out y)) {
+        try {
+          Point sp = _canvas.PointToScreen(dip);
+          x = (int)Math.Round(sp.X);
+          y = (int)Math.Round(sp.Y);
+        } catch {
+          x = (int)Math.Round(dip.X);
+          y = (int)Math.Round(dip.Y);
+        }
       }
       UpdateAt(x, y, dip.X, dip.Y);
     }

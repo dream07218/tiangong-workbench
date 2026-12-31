@@ -25,11 +25,46 @@ namespace QmModern {
     // 保留空表仅作兼容（ScriptItem.Builtin 恒为 false）。
     public static readonly Dictionary<string, string> BuiltinMap = new Dictionary<string, string>();
 
+    /// <summary>递归枚举脚本库内的 .Q 文件（跳过 _回收站），与安装器/播种逻辑保持一致。</summary>
+    public static List<string> ScriptFiles(string dir) {
+      List<string> files = new List<string>();
+      if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return files;
+      CollectScripts(dir, files, 0);
+      files.Sort(StringComparer.OrdinalIgnoreCase);
+      return files;
+    }
+
+    static void CollectScripts(string dir, List<string> files, int depth) {
+      if (depth > 32) return;
+      try { foreach (string f in Directory.GetFiles(dir, "*.Q")) files.Add(f); } catch { }
+      try {
+        foreach (string sub in Directory.GetDirectories(dir)) {
+          string n = Path.GetFileName(sub);
+          if (n.Equals("_回收站", StringComparison.OrdinalIgnoreCase)) continue;
+          CollectScripts(sub, files, depth + 1);
+        }
+      } catch { }
+    }
+
+    /// <summary>脚本显示名：顶层为去扩展名文件名；子目录脚本为「子目录\文件名」，保证名称唯一并与编辑器标题一致。</summary>
+    public static string DisplayName(string root, string file) {
+      try {
+        string rootFull = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+        string full = Path.GetFullPath(file);
+        if (full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) {
+          string rel = full.Substring(rootFull.Length);
+          if (rel.EndsWith(".Q", StringComparison.OrdinalIgnoreCase)) rel = rel.Substring(0, rel.Length - 2);
+          return rel;
+        }
+      } catch { }
+      return Path.GetFileNameWithoutExtension(file);
+    }
+
     public static List<ScriptItem> Scan(string dir) {
       List<ScriptItem> list = new List<ScriptItem>();
-      if (!Directory.Exists(dir)) return list;
-      foreach (string f in Directory.GetFiles(dir, "*.Q")) {
-        string name = Path.GetFileNameWithoutExtension(f);
+      foreach (string f in ScriptFiles(dir)) {
+        string name = DisplayName(dir, f);
+        string baseName = Path.GetFileNameWithoutExtension(f);
         ScriptItem it = new ScriptItem();
         it.FilePath = f; it.Name = name;
         string desc = "", begin = "", stop = "";
@@ -47,14 +82,14 @@ namespace QmModern {
         if (stop != "无" && stop.Length > 0) hot = (hot.Length > 0 ? hot + " / " : "") + stop;
         it.HotkeyText = hot.Length > 0 ? hot : "—";
         string tid;
-        if (BuiltinMap.TryGetValue(name, out tid)) it.ToolId = tid;
+        if (BuiltinMap.TryGetValue(baseName, out tid)) it.ToolId = tid;
         list.Add(it);
       }
       // 内置映射的排前面，其次按名称
       list.Sort(delegate (ScriptItem a, ScriptItem b) {
         int ba = a.Builtin ? 0 : 1, bb = b.Builtin ? 0 : 1;
         if (ba != bb) return ba - bb;
-        return string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+        return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
       });
       return list;
     }

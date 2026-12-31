@@ -143,7 +143,7 @@ namespace QmModern {
       _sideSlider = new Slider();
       _sideSlider.Style = (Style)Application.Current.FindResource("SliderModern");
       _sideSlider.Minimum = 176; _sideSlider.Maximum = 280; _sideSlider.Value = Math.Max(176, Math.Min(280, Config.SideWidth));
-      _sideSlider.SmallChange = 4; _sideSlider.LargeChange = 8;
+      ParamUi.ConfigureSnap(_sideSlider, 4); _sideSlider.LargeChange = 8;
       _sideSlider.ValueChanged += delegate {
         if (_sync) return;
         int w = (int)Math.Round(_sideSlider.Value);

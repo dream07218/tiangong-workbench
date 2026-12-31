@@ -115,23 +115,32 @@ namespace QmModern {
         try {
           if (Application.Current != null && Application.Current.MainWindow != null && Application.Current.MainWindow.IsVisible && !ReferenceEquals(Application.Current.MainWindow, this)) Owner = Application.Current.MainWindow;
         } catch { }
+        ScreenOverlayNative.ForceFullVirtualDeferred(this);
         LayoutHint();
-        int x, y;
+        int x = 0, y = 0;
+        Point startDip = new Point(CanvasW / 2, CanvasH / 2);
         if (PickerNative.GetCursor(out x, out y)) {
           _cx = x; _cy = y;
           if (!_has && !_dragging) { _sx = x; _sy = y; }
+          try { startDip = _canvas.PointFromScreen(new Point(x, y)); } catch { }
         }
-        UpdateCross(_w > 0 || _h > 0 ? new Point(CanvasW - 60, CanvasH - 60) : new Point(CanvasW / 2, CanvasH / 2));
+        UpdateCross(_w > 0 || _h > 0 ? new Point(CanvasW - 60, CanvasH - 60) : startDip);
         UpdateInfo();
         Activate();
         Focus();
       };
+      ScreenOverlayNative.AttachFullVirtual(this);
       SizeChanged += delegate { LayoutHint(); };
       MouseMove += delegate (object s, MouseEventArgs e) { HandleMove(e.GetPosition(_canvas)); };
       MouseLeftButtonDown += delegate (object s, MouseButtonEventArgs e) {
         Point p = e.GetPosition(_canvas);
         int x, y;
-        if (!PickerNative.GetCursor(out x, out y)) { x = (int)Math.Round(p.X); y = (int)Math.Round(p.Y); }
+        if (!PickerNative.GetCursor(out x, out y)) {
+          try {
+            Point sp = _canvas.PointToScreen(p);
+            x = (int)Math.Round(sp.X); y = (int)Math.Round(sp.Y);
+          } catch { x = (int)Math.Round(p.X); y = (int)Math.Round(p.Y); }
+        }
         _startDip = p; _sx = x; _sy = y; _cx = x; _cy = y; _w = 0; _h = 0;
         _dragging = true; _has = false;
         _rect.Visibility = Visibility.Collapsed;
@@ -189,7 +198,16 @@ namespace QmModern {
 
     void HandleMove(Point dip) {
       int x, y;
-      if (!PickerNative.GetCursor(out x, out y)) { x = (int)Math.Round(dip.X); y = (int)Math.Round(dip.Y); }
+      if (!PickerNative.GetCursor(out x, out y)) {
+        try {
+          Point sp = _canvas.PointToScreen(dip);
+          x = (int)Math.Round(sp.X);
+          y = (int)Math.Round(sp.Y);
+        } catch {
+          x = (int)Math.Round(dip.X);
+          y = (int)Math.Round(dip.Y);
+        }
+      }
       _cx = x; _cy = y;
       if (_dragging) {
         _w = Math.Abs(_cx - _sx); _h = Math.Abs(_cy - _sy);

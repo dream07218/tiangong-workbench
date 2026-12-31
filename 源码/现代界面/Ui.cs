@@ -110,12 +110,18 @@ namespace QmModern {
     /// <summary>宝石色图标牌：柔和渐变底 + 同色系描边；高对比度模式下退化为系统色图标牌。</summary>
     public static Border Tile(string glyph, Color accent, double size, double glyphSize) {
       Border b = new Border();
+      StyleTile(b, glyph, accent, size, glyphSize);
+      if (TileVisuals.Count < 512) TileVisuals.Add(new TileVisual { Target = new WeakReference(b), Glyph = glyph, Accent = accent, Size = size, GlyphSize = glyphSize });
+      return b;
+    }
+
+    static void StyleTile(Border b, string glyph, Color accent, double size, double glyphSize) {
       b.Width = size; b.Height = size; b.CornerRadius = new CornerRadius(Math.Max(7, Math.Min(12, size * 0.27)));
       b.BorderThickness = new Thickness(1);
       if (Theme.IsHighContrast) {
         b.Background = Theme.Bg2; b.BorderBrush = Theme.Border2;
         b.Child = Icon(glyph, glyphSize, Theme.Text1);
-        return b;
+        return;
       }
       LinearGradientBrush bg = new LinearGradientBrush {
         StartPoint = new Point(0, 0), EndPoint = new Point(1, 1),
@@ -128,23 +134,48 @@ namespace QmModern {
       b.BorderBrush = new SolidColorBrush(Color.FromArgb(0x6E, accent.R, accent.G, accent.B));
       Color ink = Theme.IsDark ? Theme.Mix(accent, Colors.White, 0.30) : Theme.Mix(accent, Colors.Black, 0.15);
       b.Child = Icon(glyph, glyphSize, new SolidColorBrush(ink));
-      return b;
     }
 
     /// <summary>天工徽记：鎏金渐变印章 + 圆规（Lucide drafting-compass）；高对比度模式改用系统色。</summary>
     public static FrameworkElement Logo(double size) {
       Border b = new Border();
+      StyleLogo(b, size);
+      if (LogoVisuals.Count < 128) LogoVisuals.Add(new LogoVisual { Target = new WeakReference(b), Size = size });
+      return b;
+    }
+
+    static void StyleLogo(Border b, double size) {
       b.Width = size; b.Height = size; b.CornerRadius = new CornerRadius(Math.Max(5, size * 0.27));
       b.BorderThickness = new Thickness(1);
       if (Theme.IsHighContrast) {
         b.Background = Theme.Bg2; b.BorderBrush = Theme.Border2;
         b.Child = Icon("drafting-compass", size * 0.64, Theme.Text1);
-        return b;
+        return;
       }
       b.Background = Theme.LogoGrad;
       b.BorderBrush = Ui.Alpha(Colors.White, 0.22);
       b.Child = Icon("drafting-compass", size * 0.64, Theme.AccentText);
-      return b;
+    }
+
+    class TileVisual { public WeakReference Target; public string Glyph; public Color Accent; public double Size, GlyphSize; }
+    class LogoVisual { public WeakReference Target; public double Size; }
+    static readonly List<TileVisual> TileVisuals = new List<TileVisual>();
+    static readonly List<LogoVisual> LogoVisuals = new List<LogoVisual>();
+
+    /// <summary>主题/高对比度切换后重新绘制已创建的图标牌与徽记（不重建控件树，不丢失编辑状态）。</summary>
+    public static void RefreshDynamicVisuals() {
+      for (int i = TileVisuals.Count - 1; i >= 0; i--) {
+        TileVisual tv = TileVisuals[i];
+        Border b = tv.Target != null ? tv.Target.Target as Border : null;
+        if (b == null) { TileVisuals.RemoveAt(i); continue; }
+        try { StyleTile(b, tv.Glyph, tv.Accent, tv.Size, tv.GlyphSize); } catch { }
+      }
+      for (int i = LogoVisuals.Count - 1; i >= 0; i--) {
+        LogoVisual lv = LogoVisuals[i];
+        Border b = lv.Target != null ? lv.Target.Target as Border : null;
+        if (b == null) { LogoVisuals.RemoveAt(i); continue; }
+        try { StyleLogo(b, lv.Size); } catch { }
+      }
     }
 
     public static Button PrimaryBtn(string text, RoutedEventHandler click) {

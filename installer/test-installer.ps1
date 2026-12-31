@@ -205,7 +205,7 @@ try {
   $logPath = Join-Path $sandbox 'logs\setup.log'
   Check '安装日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
   $st = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest1.txt')
-  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 57) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
+  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 67) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
   Check '自测报告版本号与程序版本一致' ($st.Header -like "*v$ver*") $st.Header
   $appLog = Join-Path $env:LOCALAPPDATA 'TianGong\logs\app.log'
   Check '主程序日志写入 %LOCALAPPDATA%\\TianGong\\logs' (Test-Path -LiteralPath $appLog)
@@ -249,14 +249,16 @@ try {
   $code = Invoke-Exe $Setup @('--no-desktop', '--hc', '--silent-install', $app1, '--repair')
   Check '静默安装参数顺序无关（--no-desktop/--hc 在 --silent-install 之前）' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $app1 '天工工作台.exe'))) "exit=$code"
 
-  # ---------- 4. 崩溃恢复：非法 journal 拒绝；合法 journal 回滚文件并清理临时目录 ----------
+  # ---------- 4. 崩溃恢复：非法 journal 拒绝；--help/错误参数不触发恢复；合法 journal 在真正安装动作时回滚 ----------
+  $badTargetFile = Join-Path $work 'not_a_dir_target.txt'
+  [IO.File]::WriteAllText($badTargetFile, 'x', [Text.Encoding]::UTF8)
   $unsafeDir = Join-Path $work 'unsafe_target'
   New-Item -ItemType Directory -Force -Path $unsafeDir | Out-Null
   [IO.File]::WriteAllText((Join-Path $unsafeDir 'keep.txt'), 'DO-NOT-TOUCH', [Text.Encoding]::UTF8)
   New-Item -ItemType Directory -Force -Path $service | Out-Null
   [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($unsafeDir, $unsafeDir, ''), (New-Object Text.UTF8Encoding($false)))
-  $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'no_such_app'))
-  Check '非法 journal（备份不在临时目录）被拒绝且不影响目标目录' ($code -eq 2 -and (Test-Path -LiteralPath (Join-Path $unsafeDir 'keep.txt')) -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
+  $code = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  Check '非法 journal（备份不在临时目录）被拒绝且不影响目标目录' ($code -eq 1 -and (Test-Path -LiteralPath (Join-Path $unsafeDir 'keep.txt')) -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))) "exit=$code"
 
   $rec = Join-Path $work 'recover_app'
   $bak = Join-Path $env:TEMP ('TianGongBackup-e2e-' + [guid]::NewGuid().ToString('N'))
@@ -271,8 +273,14 @@ try {
   Copy-Item -LiteralPath (Join-Path $service 'setup.exe') -Destination (Join-Path $bak '__setup.exe') -Force
   New-Item -ItemType Directory -Force -Path $service | Out-Null
   [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($rec, $bak, $crashStage), (New-Object Text.UTF8Encoding($false)))
+  $code = Invoke-Exe $Setup @('--not-a-real-option')
+  $noRec1 = ($code -eq 2) -and ([IO.File]::ReadAllText((Join-Path $rec 'old.txt')) -eq 'HALF-NEW') -and (Test-Path -LiteralPath (Join-Path $rec 'created.txt')) -and (Test-Path -LiteralPath $bak) -and (Test-Path -LiteralPath $crashStage) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))
+  Check '未知参数返回 2 且不触发恢复副作用' $noRec1 "exit=$code"
   $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'no_such_app'))
-  Check '无效修复入口返回参数错误（退出码 2）' ($code -eq 2) "exit=$code"
+  $noRec2 = ($code -eq 2) -and ([IO.File]::ReadAllText((Join-Path $rec 'old.txt')) -eq 'HALF-NEW') -and (Test-Path -LiteralPath (Join-Path $rec 'created.txt')) -and (Test-Path -LiteralPath $bak) -and (Test-Path -LiteralPath $crashStage) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))
+  Check '无效修复入口返回 2 且不触发恢复副作用' $noRec2 "exit=$code"
+  $code = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  Check '真正安装动作先执行崩溃恢复（目标校验失败返回 1）' ($code -eq 1) "exit=$code"
   Check '崩溃恢复还原因安装被替换的文件' ([IO.File]::ReadAllText((Join-Path $rec 'old.txt')) -eq 'ORIGINAL-OLD')
   Check '崩溃恢复删除半安装新建的文件' (-not (Test-Path -LiteralPath (Join-Path $rec 'created.txt')))
   Check '崩溃恢复清理暂存与备份目录' ((-not (Test-Path -LiteralPath $crashStage)) -and (-not (Test-Path -LiteralPath $bak)))

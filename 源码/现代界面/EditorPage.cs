@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -530,25 +531,33 @@ namespace QmModern {
         _dirty = false; UpdateDirtyUi();
         // 重建参数面板前记录左栏滚动位置与正在编辑的参数框光标/选区，重建后恢复，避免保存时跳动或丢焦点
         double leftOffset = _leftScroll == null ? 0 : _leftScroll.VerticalOffset;
-        string focusVar = null; int fSelStart = 0, fSelLen = 0;
+        string focusVar = null; int fSelStart = 0, fSelLen = 0; bool focusWasText = false;
         FrameworkElement fe = Keyboard.FocusedElement as FrameworkElement;
         if (fe != null && _varsPanel != null && IsDescendantOf(fe, _varsPanel)) {
-          focusVar = fe.Tag as string;
+          DependencyObject tagged = fe;
+          while (tagged != null && !ReferenceEquals(tagged, _varsPanel)) {
+            FrameworkElement tfe = tagged as FrameworkElement;
+            if (tfe != null && tfe.Tag is string) { focusVar = (string)tfe.Tag; break; }
+            tagged = VisualTreeHelper.GetParent(tagged) ?? LogicalTreeHelper.GetParent(tagged);
+          }
           TextBox ftb = fe as TextBox;
-          if (ftb != null) { fSelStart = ftb.SelectionStart; fSelLen = ftb.SelectionLength; }
+          if (ftb != null) { focusWasText = true; fSelStart = ftb.SelectionStart; fSelLen = ftb.SelectionLength; }
         }
         _doc.ReparseVars();
         BuildVars();
         if (_leftScroll != null) _leftScroll.ScrollToVerticalOffset(leftOffset);
         if (focusVar != null) {
-          TextBox target = FindVarTextBox(focusVar);
+          FrameworkElement target = FindVarControl(focusVar);
           if (target != null) {
-            int ss = Math.Min(fSelStart, target.Text.Length);
-            int sl = Math.Min(fSelLen, target.Text.Length - ss);
             _root.Dispatcher.BeginInvoke(new Action(delegate {
               try {
                 target.Focus();
-                target.Select(ss, sl);
+                TextBox ttb = focusWasText ? target as TextBox : null;
+                if (ttb != null) {
+                  int ss = Math.Min(fSelStart, ttb.Text.Length);
+                  int sl = Math.Min(fSelLen, ttb.Text.Length - ss);
+                  ttb.Select(ss, sl);
+                }
               } catch { }
             }), DispatcherPriority.Input);
           }
@@ -570,17 +579,46 @@ namespace QmModern {
       return false;
     }
 
-    TextBox FindVarTextBox(string varName) {
-      if (_varsPanel == null || string.IsNullOrEmpty(varName)) return null;
-      foreach (UIElement child in _varsPanel.Children) {
+    FrameworkElement FindVarControl(string varName) {
+      return FindVarControlIn(_varsPanel, varName);
+    }
+
+    /// <summary>在变量面板中按 Tag 查找参数控件（TextBox 与 DropList 的 ComboBox 均带 Tag），用于保存后恢复焦点。</summary>
+    internal static FrameworkElement FindVarControlIn(StackPanel varsPanel, string varName) {
+      if (varsPanel == null || string.IsNullOrEmpty(varName)) return null;
+      foreach (UIElement child in varsPanel.Children) {
         StackPanel block = child as StackPanel;
         if (block == null) continue;
         foreach (UIElement c in block.Children) {
-          TextBox tb = c as TextBox;
-          if (tb != null && string.Equals(tb.Tag as string, varName, StringComparison.Ordinal)) return tb;
+          FrameworkElement fe = c as FrameworkElement;
+          if (fe != null && string.Equals(fe.Tag as string, varName, StringComparison.Ordinal)) return fe;
         }
       }
       return null;
+    }
+
+    /// <summary>UserVar 数值输入校验：与解释器一致的 Invariant 浮点语法，拒绝空格分隔、字母、NaN/Infinity。</summary>
+    static bool IsValidNumberText(string s) {
+      if (string.IsNullOrEmpty(s)) return false;
+      int i = 0, n = s.Length;
+      if (s[i] == '+' || s[i] == '-') i++;
+      int digits = 0;
+      while (i < n && char.IsDigit(s[i])) { i++; digits++; }
+      if (i < n && s[i] == '.') {
+        i++;
+        while (i < n && char.IsDigit(s[i])) { i++; digits++; }
+      }
+      if (digits == 0) return false;
+      if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        int expDigits = 0;
+        while (i < n && char.IsDigit(s[i])) { i++; expDigits++; }
+        if (expDigits == 0) return false;
+      }
+      if (i != n) return false;
+      double d;
+      return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && !double.IsNaN(d) && !double.IsInfinity(d);
     }
 
     public bool TryLeave() {
@@ -649,9 +687,27 @@ namespace QmModern {
           tb.Tag = v.Name;
           AutomationProperties.SetName(tb, "参数：" + v.DescOrName);
           tb.Text = v.NumText;
+          string lastValid = v.NumText;
           tb.TextChanged += delegate {
             string t = tb.Text.Trim();
+            if (!IsValidNumberText(t)) {
+              // 非法数字不写入 UserVar 行，标红提示；失焦时恢复为上一个有效值，避免保存时静默改写说明或值
+              tb.BorderBrush = Theme.Danger;
+              tb.ToolTip = "请输入有效数字，例如 100、-5、0.5、1e3";
+              return;
+            }
+            tb.ClearValue(Control.BorderBrushProperty);
+            tb.ToolTip = null;
+            if (t == v.NumText) { lastValid = t; return; }
+            lastValid = t;
             ApplyVarEdit(v, delegate { v.NumText = t; });
+          };
+          tb.LostKeyboardFocus += delegate {
+            if (!IsValidNumberText(tb.Text.Trim())) {
+              tb.Text = lastValid;
+              tb.ClearValue(Control.BorderBrushProperty);
+              tb.ToolTip = null;
+            }
           };
           block.Children.Add(tb);
         } else if (v.Kind == "string") {
@@ -756,15 +812,23 @@ namespace QmModern {
     void DeleteScript() {
       if (_doc == null) return;
       if (IsRunningThis()) Engine.StopAll();
-      bool ok = QDialogs.Ask("删除脚本", "将「" + _name + "」移入 脚本库\\_回收站（可随时恢复）？", "删除", "取消");
+      bool ok = QDialogs.Ask("删除脚本", "将「" + _name + "」移入同级 _回收站 文件夹（可随时恢复）？", "删除", "取消");
       if (!ok) return;
       try {
         string rec = Path.Combine(Path.GetDirectoryName(_path), "_回收站");
         Directory.CreateDirectory(rec);
-        string target = Path.Combine(rec, _name + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".Q");
+        string recName = Path.GetFileNameWithoutExtension(_path);
+        string target = Path.Combine(rec, recName + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".Q");
         File.Move(_path, target);
-        // 记录内置脚本墓碑：全用户安装首次启动不再把用户删掉的内置模板重新复制回来
-        if (_win != null) _win.RecordDeletedScript(Path.GetFileName(_path));
+        // 记录内置脚本墓碑（相对脚本库路径，支持子目录）：全用户安装首次启动不再把用户删掉的内置模板重新复制回来
+        if (_win != null) {
+          string rel = _path;
+          try {
+            string root = _win.ScriptDir.TrimEnd('\\') + "\\";
+            if (_path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) rel = _path.Substring(root.Length);
+          } catch { }
+          _win.RecordDeletedScript(rel);
+        }
         _dirty = false;
         _win.OnScriptDeleted();
       } catch (Exception ex) {

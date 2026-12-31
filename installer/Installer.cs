@@ -18,18 +18,18 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.3 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.4 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.3 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.4 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.1.3.0")]
-[assembly: AssemblyFileVersion("4.1.3.0")]
-[assembly: AssemblyInformationalVersion("4.1.3")]
+[assembly: AssemblyVersion("4.1.4.0")]
+[assembly: AssemblyFileVersion("4.1.4.0")]
+[assembly: AssemblyInformationalVersion("4.1.4")]
 
 namespace TianGongSetup
 {
@@ -74,7 +74,7 @@ namespace TianGongSetup
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.1.3";
+    public const string AppVersion = "4.1.4";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";
@@ -1591,7 +1591,6 @@ namespace TianGongSetup
         SafeError("全用户卸载需要管理员权限（可能取消了 UAC 提示）。");
         return 1;
       }
-      if (!helpMode) RecoverPendingInstall();
 
       if (mode == "--silent-uninstall")
       {
@@ -1599,6 +1598,7 @@ namespace TianGongSetup
         {
           string dir = args.Length >= 2 ? NormalizeDir(args[1]) : ResolveUninstallDir(args);
           if (string.IsNullOrEmpty(dir)) { SafeError("未找到天工工作台的安装位置。"); return 2; }
+          RecoverPendingInstall();
           Uninstall(dir, null);
           return 0;
         }
@@ -1629,6 +1629,7 @@ namespace TianGongSetup
           MessageBox.Show("安装位置无效：" + ex.Message, AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
           return 2;
         }
+        RecoverPendingInstall();
         Application.Run(new InstallerForm(true, dir));
         return 0;
       }
@@ -1640,7 +1641,7 @@ namespace TianGongSetup
     {
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault(false);
-      // 预扫描 --all-users / --hc（顺序无关），让 DEV_TOOLS 测试入口与调色板在完整参数解析前保持一致行为
+      // 预扫描 --all-users / --hc（顺序无关），仅用于 DEV_TOOLS 入口与初始调色板；完整参数解析在下方进行
       bool preAllUsers = false, preHc = false;
       for (int i = 0; i < args.Length; i++)
       {
@@ -1649,7 +1650,7 @@ namespace TianGongSetup
       }
       AllUsersMode = preAllUsers;
       InstallerForm.ApplySystemPalette(preHc || SystemInformation.HighContrast);
-      RecoverPendingInstall();
+      // 注意：RecoverPendingInstall() 必须等参数解析、--help 与错误参数返回之后再调用，避免查看帮助/误输参数时改动磁盘
 
 #if DEV_TOOLS
       if (args.Length >= 2 && args[0] == "--test-service-acl")
@@ -1692,11 +1693,11 @@ namespace TianGongSetup
       {
         try
         {
-          using (InstallerForm f1 = new InstallerForm(false, null)) { }
-          using (InstallerForm f2 = new InstallerForm(true, Path.Combine(Path.GetTempPath(), "tg-ui-smoke"))) { }
+          using (InstallerForm f1 = new InstallerForm(false, null)) { f1.SmokePaletteRebuild(); }
+          using (InstallerForm f2 = new InstallerForm(true, Path.Combine(Path.GetTempPath(), "tg-ui-smoke"))) { f2.SmokePaletteRebuild(); }
           InstallerForm.ApplySystemPalette(true);
-          using (InstallerForm f3 = new InstallerForm(false, null)) { }
-          using (InstallerForm f4 = new InstallerForm(true, Path.Combine(Path.GetTempPath(), "tg-ui-smoke"))) { }
+          using (InstallerForm f3 = new InstallerForm(false, null)) { f3.SmokePaletteRebuild(); }
+          using (InstallerForm f4 = new InstallerForm(true, Path.Combine(Path.GetTempPath(), "tg-ui-smoke"))) { f4.SmokePaletteRebuild(); }
           return 0;
         }
         catch (Exception ex) { SafeError("UI smoke 失败: " + ex); return 1; }
@@ -1804,6 +1805,7 @@ namespace TianGongSetup
             }
             catch { SafeError("全用户修复需要管理员权限（可能取消了 UAC 提示）。"); return 1; }
           }
+          RecoverPendingInstall();
           Application.Run(new InstallerForm(false, null, rdir, true));
           return 0;
         }
@@ -1847,9 +1849,11 @@ namespace TianGongSetup
             return 1;
           }
         }
+        RecoverPendingInstall();
         Application.Run(new InstallerForm(false, null));
         return 0;
       }
+      RecoverPendingInstall();
       Application.Run(new InstallerForm(false, null));
       return 0;
     }
@@ -2077,9 +2081,11 @@ namespace TianGongSetup
 
     readonly bool _uninstallMode;
     readonly float _scale = 1f;
-    readonly string _dirOverride;
+    string _dirOverride;
+    readonly string _uninstallDirArg;
     readonly bool _repairPreset;
-    bool _busy, _done;
+    bool _busy, _done, _rebuilding;
+    bool _lastSystemHc;
     string _installedDir;
     TextBox _pathBox;
     Button _browseBtn, _primaryBtn, _cancelBtn, _closeBtn;
@@ -2102,6 +2108,7 @@ namespace TianGongSetup
     {
       _uninstallMode = uninstall;
       _dirOverride = initialDirOverride;
+      _uninstallDirArg = uninstallDir;
       _repairPreset = repairPreset && !uninstall;
       float dpi = 96f;
       try { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) dpi = g.DpiX; } catch { }
@@ -2112,8 +2119,10 @@ namespace TianGongSetup
         wa = scr != null ? scr.WorkingArea : new Rectangle(0, 0, 1024, 768);
       }
       catch { wa = new Rectangle(0, 0, 1024, 768); }
-      float fit = Math.Min(1f, Math.Min(wa.Width / 610f, wa.Height / 450f));
-      _scale = Math.Max(0.75f, Math.Min(dpi / 96f, fit));
+      // 按系统 DPI 放大（125%/150%/200% 不再被 fit 的 1.0 封顶），同时确保放大后的窗口不超出工作区
+      float wanted = Math.Max(0.75f, dpi / 96f);
+      float fit = Math.Min(wa.Width / 610f, wa.Height / 450f);
+      _scale = Math.Max(0.75f, Math.Min(wanted, fit));
       AutoScaleMode = AutoScaleMode.None;
 
       Text = uninstall ? "卸载天工工作台" : "天工工作台 安装程序";
@@ -2129,6 +2138,10 @@ namespace TianGongSetup
       try { icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
       if (icon != null) Icon = icon;
       BuildUi(uninstallDir);
+      _lastSystemHc = SystemInformation.HighContrast;
+      try { SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged; } catch { }
+      FormClosed += delegate { try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { } };
+      Disposed += delegate { try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { } };
       Load += delegate
       {
         try
@@ -2154,6 +2167,74 @@ namespace TianGongSetup
         }
       };
     }
+
+    void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+      if (IsDisposed) return;
+      try
+      {
+        if (InvokeRequired) { BeginInvoke(new Action(CheckSystemPaletteChange)); return; }
+        CheckSystemPaletteChange();
+      }
+      catch { }
+    }
+
+    /// <summary>运行期间切换 Windows 高对比度时按新系统色重建向导控件，保留已选路径与复选框状态。</summary>
+    void CheckSystemPaletteChange()
+    {
+      if (IsDisposed || _rebuilding) return;
+      bool now = false;
+      try { now = SystemInformation.HighContrast; } catch { }
+      if (now == _lastSystemHc) return;
+      _lastSystemHc = now;
+      if (_busy || _done) return;
+      RebuildForPalette(now);
+    }
+
+    void RebuildForPalette(bool hc)
+    {
+      if (IsDisposed || _rebuilding) return;
+      string path = _pathBox != null ? _pathBox.Text : null;
+      bool desk = _deskCheck != null && _deskCheck.Checked;
+      bool launch = _launchCheck != null && _launchCheck.Checked;
+      bool repair = _repairCheck != null && _repairCheck.Checked;
+      _rebuilding = true;
+      try
+      {
+        ApplySystemPalette(hc);
+        SuspendLayout();
+        List<Control> oldControls = new List<Control>();
+        foreach (Control old in Controls) oldControls.Add(old);
+        Controls.Clear();
+        foreach (Control old in oldControls) { try { old.Dispose(); } catch { } }
+        _pathBox = null; _browseBtn = null; _primaryBtn = null; _cancelBtn = null; _closeBtn = null;
+        _deskCheck = null; _launchCheck = null; _repairCheck = null;
+        _hintLbl = null; _statusLbl = null; _pctLbl = null; _bar = null;
+        if (!_uninstallMode && !string.IsNullOrEmpty(path)) _dirOverride = path;
+        BuildUi(_uninstallDirArg);
+        if (_pathBox != null && !string.IsNullOrEmpty(path)) _pathBox.Text = path;
+        if (_deskCheck != null) _deskCheck.Checked = desk;
+        if (_launchCheck != null) _launchCheck.Checked = launch;
+        if (_repairCheck != null) _repairCheck.Checked = repair;
+        if (!_uninstallMode) UpdatePathHint();
+        BackColor = Bg; ForeColor = TextCol;
+        ResumeLayout(true);
+        Invalidate(true);
+      }
+      catch { try { ResumeLayout(true); } catch { } }
+      finally { _rebuilding = false; }
+    }
+
+#if DEV_TOOLS
+    internal void SmokePaletteRebuild()
+    {
+      RebuildForPalette(!Hc);
+      if (Controls.Count == 0) throw new InvalidOperationException("重建后控件为空");
+      RebuildForPalette(!Hc);
+      if (Controls.Count == 0) throw new InvalidOperationException("再次重建后控件为空");
+      _lastSystemHc = SystemInformation.HighContrast;
+    }
+#endif
 
     Font UiFont(float sizePt, FontStyle style)
     {

@@ -108,7 +108,9 @@ namespace QmModern {
       };
       Loaded += OnLoaded;
       StateChanged += OnStateChanged;
+      try { SystemParameters.StaticPropertyChanged += OnSystemParametersChanged; } catch { }
       Closed += delegate {
+        try { SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged; } catch { }
         try {
           if (_hwnd != IntPtr.Zero) {
             Native.UnregisterHotKey(_hwnd, 1); Native.UnregisterHotKey(_hwnd, 2);
@@ -119,6 +121,26 @@ namespace QmModern {
         Engine.StopAll();
         Config.SaveFailed = null;
       };
+    }
+
+    bool _hcSyncPending = false;
+    /// <summary>Windows 高对比度在运行期间切换时即时重刷主题、页面与图标牌，不需要重启。</summary>
+    void OnSystemParametersChanged(object sender, PropertyChangedEventArgs e) {
+      if (_hcSyncPending) return;
+      bool hc = false;
+      try { hc = SystemParameters.HighContrast; } catch { }
+      if (hc == Theme.IsHighContrast) return;
+      _hcSyncPending = true;
+      Dispatcher.BeginInvoke(new Action(delegate {
+        _hcSyncPending = false;
+        bool now = false;
+        try { now = SystemParameters.HighContrast; } catch { }
+        if (now == Theme.IsHighContrast) return;
+        ApplyAppearance(false);
+        if (_library != null) _library.Reload();
+        if (_settings != null) _settings.SyncStats();
+        ShowNotice("外观已同步", now ? "已切换到 Windows 高对比度配色。" : "已退出 Windows 高对比度配色，恢复当前主题。", Theme.Emphasis.Color, 4);
+      }), DispatcherPriority.Normal);
     }
 
     void OnConfigSaveFailed(string msg) {
@@ -207,16 +229,17 @@ namespace QmModern {
       return set;
     }
 
-    /// <summary>用户删除内置脚本后写入墓碑，全用户/回退脚本库下次启动时不再自动复活该脚本；用户自行新增的文件不受影响。</summary>
-    public void RecordDeletedScript(string fileName) {
-      if (string.IsNullOrEmpty(fileName) || !UsingUserScriptDir) return;
+    /// <summary>用户删除内置脚本后写入墓碑，全用户/回退脚本库下次启动时不再自动复活该脚本；用户自行新增的文件不受影响。relPath 为相对脚本库根目录的路径（支持子目录）。</summary>
+    public void RecordDeletedScript(string relPath) {
+      if (string.IsNullOrEmpty(relPath) || !UsingUserScriptDir) return;
       try {
-        string name = Path.GetFileName(fileName);
-        if (string.IsNullOrEmpty(name)) return;
-        if (!File.Exists(Path.Combine(BuiltinScriptDir, name))) return; // 只记录删除的确实是内置脚本
+        string rel = relPath.Replace('\\', '/').TrimStart('/');
+        if (rel.Length == 0 || rel.Contains("..")) return;
+        string full = Path.Combine(BuiltinScriptDir, rel.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(full)) return; // 只记录删除的确实是内置脚本
         string dst = ScriptDir;
         HashSet<string> deleted = ReadDeletedBuiltins(dst);
-        if (!deleted.Add(name)) return;
+        if (!deleted.Add(rel)) return;
         Directory.CreateDirectory(dst);
         List<string> lines = new List<string>(deleted);
         lines.Sort(StringComparer.OrdinalIgnoreCase);
@@ -649,7 +672,7 @@ namespace QmModern {
       try {
         if (!File.Exists(path)) { RefreshEngineCard(); return; }
         QScriptDoc doc = QScriptDoc.Load(path);
-        string name = Path.GetFileNameWithoutExtension(path);
+        string name = ScriptLib.DisplayName(ScriptDir, path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
         StartScriptChecked(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey, QInterpreter.VarsFromDoc(doc));
@@ -662,7 +685,7 @@ namespace QmModern {
     void RefreshEngineCard() {
       if (_engineSub == null) return;
       int count = 0;
-      try { if (Directory.Exists(ScriptDir)) count = Directory.GetFiles(ScriptDir, "*.Q").Length; } catch { }
+      try { count = ScriptLib.ScriptFiles(ScriptDir).Count; } catch { }
       bool busy = Engine.ActiveKind == "script";
       _engineState.Text = busy ? "运行中" : "就绪";
       _engineState.Foreground = busy ? Theme.Emphasis : Theme.Success;
@@ -795,11 +818,11 @@ namespace QmModern {
       try {
         if (Directory.Exists(ScriptDir)) {
           string selfKey = string.IsNullOrEmpty(path) ? "" : HotkeyStatusKey(path);
-          foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
+          foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
             if (selfKey.Length > 0 && string.Equals(HotkeyStatusKey(f), selfKey, StringComparison.OrdinalIgnoreCase)) continue;
             QScriptDoc other;
             try { other = QScriptDoc.Load(f); } catch { continue; }
-            if (other.Enabled && other.BeginHotkey == vk) return "F" + (vk - 111) + " 已被脚本「" + Path.GetFileNameWithoutExtension(f) + "」使用";
+            if (other.Enabled && other.BeginHotkey == vk) return "F" + (vk - 111) + " 已被脚本「" + ScriptLib.DisplayName(ScriptDir, f) + "」使用";
           }
         }
       } catch { }
@@ -819,11 +842,11 @@ namespace QmModern {
       List<string> failures = new List<string>();
       try {
         if (!Directory.Exists(ScriptDir)) return;
-        foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
+        foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
           QScriptDoc doc;
           try { doc = QScriptDoc.Load(f); } catch { continue; }
           if (!doc.Enabled) continue;
-          string sname = Path.GetFileNameWithoutExtension(f);
+          string sname = ScriptLib.DisplayName(ScriptDir, f);
           string key = HotkeyStatusKey(f);
           int vk = doc.BeginHotkey;
           if (vk == 0) {
@@ -899,12 +922,12 @@ namespace QmModern {
       if (doc.Enabled && doc.BeginHotkey != 0) {
         try {
           if (Directory.Exists(ScriptDir)) {
-            foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
+            foreach (string f in ScriptLib.ScriptFiles(ScriptDir)) {
               if (!string.IsNullOrEmpty(path) && string.Equals(Path.GetFullPath(f), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase)) continue;
               QScriptDoc other;
               try { other = QScriptDoc.Load(f); } catch { continue; }
               if (other.Enabled && other.BeginHotkey == doc.BeginHotkey) {
-                message = "启动热键 F" + (doc.BeginHotkey - 111) + " 已被脚本「" + Path.GetFileNameWithoutExtension(f) + "」使用，请换一个功能键。";
+                message = "启动热键 F" + (doc.BeginHotkey - 111) + " 已被脚本「" + ScriptLib.DisplayName(ScriptDir, f) + "」使用，请换一个功能键。";
                 return false;
               }
             }

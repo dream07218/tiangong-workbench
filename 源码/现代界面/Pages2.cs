@@ -463,12 +463,9 @@ namespace QmModern {
       if (_stats == null) return;
       int total = 0, enabled = 0;
       try {
-        string dir = _win.ScriptDir;
-        if (Directory.Exists(dir)) {
-          foreach (string f in Directory.GetFiles(dir, "*.Q")) {
-            total++;
-            try { if (QScriptDoc.Load(f).Enabled) enabled++; } catch { }
-          }
+        foreach (ScriptItem it in ScriptLib.Scan(_win.ScriptDir)) {
+          total++;
+          if (it.Enabled) enabled++;
         }
       } catch { }
       _stats.Text = "· 内置 Q 语言解释器：就绪（" + QInterpreter.SupportedCommands.Length + " 类指令可用）\n" +

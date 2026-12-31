@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -58,6 +59,33 @@ namespace QmModern {
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr hdc, int nXPos, int nYPos);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct SHELLEXECUTEINFO {
+      public int cbSize;
+      public uint fMask;
+      public IntPtr hwnd;
+      [MarshalAs(UnmanagedType.LPWStr)] public string lpVerb;
+      [MarshalAs(UnmanagedType.LPWStr)] public string lpFile;
+      [MarshalAs(UnmanagedType.LPWStr)] public string lpParameters;
+      [MarshalAs(UnmanagedType.LPWStr)] public string lpDirectory;
+      public int nShow;
+      public IntPtr hInstApp;
+      public IntPtr lpIDList;
+      [MarshalAs(UnmanagedType.LPWStr)] public string lpClass;
+      public IntPtr hkeyClass;
+      public uint dwHotKey;
+      public IntPtr hIconOrMonitor;
+      public IntPtr hProcess;
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool ShellExecuteExW(ref SHELLEXECUTEINFO lpExecInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
   }
 
   /// <summary>真实按键/鼠标/对话框宿主。</summary>
@@ -174,6 +202,7 @@ namespace QmModern {
       string file, args;
       SplitCommandLine(cmd.Trim(), out file, out args);
       if (file.Length == 0) throw new InvalidOperationException("启动程序失败：命令为空。");
+      if (wait) return RunCommandAndWait(file, args, windowStyle);
       ProcessStartInfo psi = new ProcessStartInfo();
       psi.FileName = file;
       psi.Arguments = args;
@@ -182,15 +211,86 @@ namespace QmModern {
       try {
         using (Process p = Process.Start(psi)) {
           if (p == null) return 0;
-          if (!wait) return 0;
-          while (!p.WaitForExit(100)) {
+          return 0;
+        }
+      } catch (Exception ex) {
+        Program.Log("Q RunCommand fail: " + ex.Message);
+        throw new InvalidOperationException("启动程序失败：" + ex.Message);
+      }
+    }
+
+    // wait=True 统一走 ShellExecuteEx + SEE_MASK_NOCLOSEPROCESS：既能通过 PATH/文件关联/快捷方式/UAC 启动，
+    // 又能拿到真实进程句柄等待退出并读取退出码；仅当目标由已运行的单实例程序（如浏览器 URL）接管时没有新进程句柄
+    int RunCommandAndWait(string file, string args, int windowStyle) {
+      int show;
+      switch (windowStyle) {
+        case 0: show = 0; break;   // SW_HIDE
+        case 2: case 6: show = 2; break; // SW_SHOWMINIMIZED
+        case 3: show = 3; break;   // SW_SHOWMAXIMIZED
+        default: show = 1; break;  // SW_SHOWNORMAL
+      }
+      Win.SHELLEXECUTEINFO sei = new Win.SHELLEXECUTEINFO();
+      sei.cbSize = Marshal.SizeOf(typeof(Win.SHELLEXECUTEINFO));
+      sei.fMask = 0x00000040u /* SEE_MASK_NOCLOSEPROCESS */ | 0x00000100u /* SEE_MASK_NOASYNC */ | 0x00000400u /* SEE_MASK_FLAG_NO_UI */;
+      sei.lpVerb = "open";
+      sei.lpFile = file;
+      sei.lpParameters = string.IsNullOrEmpty(args) ? null : args;
+      sei.nShow = show;
+      try {
+        // ShellExecuteEx 可能加载 Shell 扩展（COM），必须在 STA 线程调用；脚本工作线程是 MTA，这里用短命 STA 线程只负责发起并取回进程句柄
+        int shellErr = 0;
+        IntPtr launched = IntPtr.Zero;
+        bool launchTimedOut = false;
+        object gate = new object();
+        bool abandoned = false;
+        Thread sta = new Thread(delegate () {
+          try {
+            Win.SHELLEXECUTEINFO info = sei;
+            if (Win.ShellExecuteExW(ref info)) {
+              IntPtr hp = info.hProcess;
+              lock (gate) {
+                if (abandoned) { if (hp != IntPtr.Zero) Win.CloseHandle(hp); }
+                else launched = hp;
+              }
+            } else shellErr = Marshal.GetLastWin32Error();
+          } catch { shellErr = -1; }
+        });
+        sta.IsBackground = true;
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        if (!sta.Join(15000)) {
+          launchTimedOut = true;
+          IntPtr late = IntPtr.Zero;
+          lock (gate) { abandoned = true; late = launched; launched = IntPtr.Zero; }
+          if (late != IntPtr.Zero) Win.CloseHandle(late);
+          sta.Join(200);
+        }
+        if (launchTimedOut) throw new InvalidOperationException("启动程序失败：Shell 启动请求超时。");
+        if (shellErr != 0) throw new Win32Exception(shellErr);
+        if (launched == IntPtr.Zero) {
+          Program.Log("Q RunCommand wait: ShellExecuteEx 未返回进程句柄（目标由已有进程/URL 关联接管），无法等待: " + file);
+          return 0;
+        }
+        try {
+          while (true) {
+            uint w = Win.WaitForSingleObject(launched, 100);
+            if (w == 0) break;
+            if (w == 0xFFFFFFFFu) {
+              int err = Marshal.GetLastWin32Error();
+              throw new Win32Exception(err);
+            }
             if (StopRequested()) throw new QStopException();
           }
-          return p.ExitCode;
+          uint code;
+          if (!Win.GetExitCodeProcess(launched, out code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+          return unchecked((int)code);
+        } finally {
+          if (launched != IntPtr.Zero) Win.CloseHandle(launched);
         }
       } catch (QStopException) { throw; }
+      catch (InvalidOperationException) { throw; }
       catch (Exception ex) {
-        Program.Log("Q RunCommand fail: " + ex.Message);
+        Program.Log("Q RunCommand wait fail: " + ex.Message);
         throw new InvalidOperationException("启动程序失败：" + ex.Message);
       }
     }

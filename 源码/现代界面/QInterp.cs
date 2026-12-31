@@ -32,6 +32,38 @@ namespace QmModern {
     static bool IsIdStart(char c) { return char.IsLetter(c) || c == '_'; }
     static bool IsIdChar(char c) { return char.IsLetterOrDigit(c) || c == '_'; }
 
+    /// <summary>当前物理行冒号前的内容是否属于「单行 If ... Then ...」：是则冒号属于 Then/Else 子句内部，不能拆成顶层语句。</summary>
+    static bool IsInlineIfHeader(string seg) {
+      int i = 0;
+      while (i < seg.Length && char.IsWhiteSpace(seg[i])) i++;
+      int st = i;
+      while (i < seg.Length && IsIdChar(seg[i])) i++;
+      string first = seg.Substring(st, i - st);
+      if (!first.Equals("If", StringComparison.OrdinalIgnoreCase) && !first.Equals("IfColor", StringComparison.OrdinalIgnoreCase)) return false;
+      bool inStr = false;
+      int depth = 0;
+      for (; i < seg.Length; i++) {
+        char c = seg[i];
+        if (inStr) {
+          if (c == '"') {
+            if (i + 1 < seg.Length && seg[i + 1] == '"') i++;
+            else inStr = false;
+          }
+          continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '(' || c == '{') { depth++; continue; }
+        if (c == ')' || c == '}') { if (depth > 0) depth--; continue; }
+        if (depth != 0 || !IsIdStart(c)) continue;
+        int ws = i;
+        while (i < seg.Length && IsIdChar(seg[i])) i++;
+        string word = seg.Substring(ws, i - ws);
+        i--;
+        if (word.Equals("Then", StringComparison.OrdinalIgnoreCase)) return true;
+      }
+      return false;
+    }
+
     public static List<StmtLine> SplitStatements(List<string> codeLines) {
       List<StmtLine> res = new List<StmtLine>();
       for (int li = 0; li < codeLines.Count; li++) {
@@ -56,6 +88,8 @@ namespace QmModern {
           if (c == '(' || c == '{') { depth++; cur.Append(c); continue; }
           if (c == ')' || c == '}') { if (depth > 0) depth--; cur.Append(c); continue; }
           if (c == ':' && depth == 0) {
+            // 单行 If cond Then a = 1 : b = 2 [Else ...]：Then/Else 后的冒号是子句内语句分隔符
+            if (IsInlineIfHeader(cur.ToString())) { cur.Append(c); continue; }
             string s = cur.ToString().Trim();
             if (s.Length > 0) res.Add(new StmtLine { Line = li + 1, Text = s });
             cur.Length = 0;
@@ -115,7 +149,7 @@ namespace QmModern {
         if (two == "<>" || two == "<=" || two == ">=") {
           list.Add(new Tok { Kind = "op", Text = two }); i += 2; continue;
         }
-        if ("=<>+-*/\\^&(),.{}".IndexOf(c) >= 0) {
+        if ("=<>+-*/\\^&(),.{}:".IndexOf(c) >= 0) {
           list.Add(new Tok { Kind = "op", Text = c.ToString() }); i++; continue;
         }
         throw new QError(line, "无法识别的字符: " + c);
@@ -164,7 +198,7 @@ namespace QmModern {
   class GotoSt : St { public string Label; }
   class LabelSt : St { public string Label; }
 
-  class SubDef { public string Name; public List<string> Params = new List<string>(); public Block Body = new Block(); public bool IsFunction; }
+  class SubDef { public string Name; public List<string> Params = new List<string>(); public HashSet<string> Locals = new HashSet<string>(StringComparer.OrdinalIgnoreCase); public Block Body = new Block(); public bool IsFunction; }
   #endregion
 
   #region 语法分析
@@ -410,15 +444,8 @@ namespace QmModern {
     }
 
     St ParseIfBody(Expr cond, string missingThenMsg) {
+      if (pos < toks.Count) return ParseInlineIfBody(cond, cond.Line);
       IfSt st = new IfSt { Line = cond.Line };
-      if (pos < toks.Count) {
-        // 单行 If cond Then stmt
-        Block tb = new Block();
-        St inner = ParseInlineRest(cond.Line);
-        if (inner != null) tb.Stmts.Add(inner);
-        st.Branches.Add(new KeyValuePair<Expr, Block>(cond, tb));
-        return st;
-      }
       idx++; // 跳过 If 头行
       Block body = ParseBlock("ELSEIF", "ELSE", "END IF");
       st.Branches.Add(new KeyValuePair<Expr, Block>(cond, body));
@@ -461,28 +488,169 @@ namespace QmModern {
       return e;
     }
 
-    St ParseInlineRest(int line) {
-      if (pos >= toks.Count) return null;
-      // 从当前 pos 解析一条简单语句
-      List<Tok> save = toks; int savePos = pos; int saveLine = curLine;
-      // 构造剩余 token 列表重新走一个简化 parse
-      if (toks[pos].Kind == "id") {
-        string name = toks[pos].Text;
-        if (pos + 1 < toks.Count && IsOp(toks[pos + 1], "=")) {
-          pos += 2;
-          Expr v = ParseExpr();
-          return new AssignSt { Line = line, Name = name, Value = v };
-        }
+    // 单行 If/IfColor 的 Then/Else 子句解析（支持冒号分隔多条语句、Else、嵌套单行 If 与完整简单语句）
+    St ParseInlineIfBody(Expr cond, int line) {
+      IfSt st = new IfSt { Line = line };
+      Block tb = ParseInlineBlock(true);
+      st.Branches.Add(new KeyValuePair<Expr, Block>(cond, tb));
+      if (IsWord(Cur, "Else")) {
         pos++;
-        List<Expr> args = new List<Expr>();
-        while (pos < toks.Count) {
-          args.Add(ParseExpr());
-          if (IsOp(Cur, ",")) { pos++; continue; }
-          break;
-        }
-        return new CommandSt { Line = line, Name = name, Args = args };
+        st.ElseBody = ParseInlineBlock(false);
       }
-      throw new QError(curLine, "无法解析单行 If 语句");
+      return st;
+    }
+
+    Block ParseInlineBlock(bool stopAtElse) {
+      Block b = new Block();
+      while (true) {
+        while (IsOp(Cur, ":")) pos++;
+        if (pos >= toks.Count) break;
+        if (stopAtElse && IsWord(Cur, "Else")) break;
+        if (IsWord(Cur, "ElseIf")) throw new QError(curLine, "单行 If 不支持 ElseIf，请改为多行 If/ElseIf/End If");
+        St s = ParseInlineStatement(stopAtElse);
+        if (s != null) b.Stmts.Add(s);
+        if (IsOp(Cur, ":")) { pos++; continue; }
+        if (pos >= toks.Count) break;
+        if (stopAtElse && IsWord(Cur, "Else")) break;
+        throw new QError(curLine, "单行 If 语句有多余内容: " + (Cur == null ? "" : Cur.Text));
+      }
+      return b;
+    }
+
+    void ExpectInlineEnd(bool allowElse) {
+      if (pos >= toks.Count || IsOp(Cur, ":")) return;
+      if (allowElse && IsWord(Cur, "Else")) return;
+      throw new QError(curLine, "单行 If 语句有多余内容: " + (Cur == null ? "" : Cur.Text));
+    }
+
+    St ParseInlineStatement(bool allowElse) {
+      if (pos >= toks.Count) return null;
+      if (toks[pos].Kind != "id") throw new QError(curLine, "无法解析单行 If 语句");
+      string k = GetKey(toks.GetRange(pos, toks.Count - pos));
+      switch (k) {
+        case "IF": {
+          pos++;
+          Expr c = ParseCondUntilThen();
+          if (pos >= toks.Count) throw new QError(curLine, "嵌套的单行 If 缺少 Then 后的语句");
+          return ParseInlineIfBody(c, curLine);
+        }
+        case "IFCOLOR": {
+          pos++;
+          List<Expr> a = new List<Expr>();
+          while (true) {
+            a.Add(ParseExpr());
+            if (IsOp(Cur, ",")) { pos++; continue; }
+            break;
+          }
+          if (!IsWord(Cur, "Then")) throw new QError(curLine, "IfColor 缺少 Then");
+          pos++;
+          if (pos >= toks.Count) throw new QError(curLine, "嵌套的单行 IfColor 缺少 Then 后的语句");
+          return ParseInlineIfBody(new CallE { Name = "__IFCOLOR", Args = a, Line = curLine }, curLine);
+        }
+        case "DIM": {
+          DimSt ds = new DimSt { Line = curLine };
+          pos++;
+          while (pos < toks.Count) {
+            if (IsOp(Cur, ",")) { pos++; continue; }
+            if (Cur.Kind != "id") break;
+            ds.Names.Add(Cur.Text); pos++;
+            if (IsWord(Cur, "As")) { pos++; if (pos < toks.Count && Cur.Kind == "id") pos++; }
+            if (IsOp(Cur, ",")) { pos++; continue; }
+            break;
+          }
+          ExpectInlineEnd(allowElse);
+          return ds.Names.Count > 0 ? ds : null;
+        }
+        case "EXIT": case "EXIT DO": case "EXIT FOR": case "EXIT WHILE": case "EXIT SUB": case "EXIT FUNCTION": {
+          if (toks.Count - pos < 2 || toks[pos + 1].Kind != "id") throw new QError(curLine, "Exit 后缺少内容");
+          string kind = toks[pos + 1].Text.ToUpperInvariant();
+          if (kind == "SUB" || kind == "FUNCTION") kind = "SUB";
+          pos += 2;
+          ExpectInlineEnd(allowElse);
+          return new ExitSt { Line = curLine, Kind = kind };
+        }
+        case "REM": {
+          if (toks.Count - pos < 2) { pos++; return null; }
+          string lb = toks[pos + 1].Text;
+          pos += 2;
+          ExpectInlineEnd(allowElse);
+          return new LabelSt { Line = curLine, Label = lb };
+        }
+        case "ENDSCRIPT": case "EXITSCRIPT": {
+          pos++;
+          ExpectInlineEnd(allowElse);
+          return new EndScriptSt { Line = curLine };
+        }
+        case "GOTO": {
+          if (toks.Count - pos < 2) throw new QError(curLine, "Goto 后缺少标签");
+          string lb = toks[pos + 1].Text;
+          pos += 2;
+          ExpectInlineEnd(allowElse);
+          return new GotoSt { Line = curLine, Label = lb };
+        }
+        case "CALL": {
+          pos++;
+          Expr e = ParseExpr();
+          ExpectInlineEnd(allowElse);
+          VarE bare = e as VarE;
+          if (bare != null) e = new CallE { Name = bare.Name, Line = curLine };
+          return new CallSt { Line = curLine, Call = e };
+        }
+        case "SET": {
+          pos++;
+          string name = NeedId();
+          NeedOp("=");
+          Expr v = ParseExpr();
+          ExpectInlineEnd(allowElse);
+          return new AssignSt { Line = curLine, Name = name, Value = v };
+        }
+        case "FOR": case "DO": case "WHILE": case "SELECT CASE": case "SUB": case "FUNCTION": case "ELSEIF":
+          throw new QError(curLine, "单行 If 内不支持 " + k + " 块语句，请改用多行写法");
+      }
+      string first = toks[pos].Text;
+      if (pos + 1 < toks.Count && IsOp(toks[pos + 1], "=")) {
+        pos += 2;
+        Expr v = ParseExpr();
+        ExpectInlineEnd(allowElse);
+        return new AssignSt { Line = curLine, Name = first, Value = v };
+      }
+      if (pos + 1 < toks.Count && IsOp(toks[pos + 1], ".")) {
+        pos++;
+        Expr target = new VarE { Name = first, Line = curLine };
+        string mem = null;
+        while (IsOp(Cur, ".")) {
+          pos++;
+          mem = NeedId();
+          if (IsOp(Cur, ".")) { target = new MemberE { Target = target, Name = mem, Line = curLine }; mem = null; }
+          else break;
+        }
+        List<Expr> margs = new List<Expr>();
+        if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); }
+        else if (pos < toks.Count && !IsOp(Cur, ":") && !(allowElse && IsWord(Cur, "Else"))) {
+          while (true) {
+            margs.Add(ParseExpr());
+            if (IsOp(Cur, ",")) { pos++; continue; }
+            break;
+          }
+        }
+        ExpectInlineEnd(allowElse);
+        return new CallSt { Line = curLine, Call = new CallE { Target = target, Name = mem, Args = margs, Line = curLine } };
+      }
+      if (pos + 1 < toks.Count && IsOp(toks[pos + 1], "(")) {
+        Expr e = ParseExpr();
+        ExpectInlineEnd(allowElse);
+        return new CallSt { Line = curLine, Call = e };
+      }
+      string cmd = toks[pos].Text;
+      pos++;
+      List<Expr> args = new List<Expr>();
+      while (pos < toks.Count && !IsOp(Cur, ":") && !(allowElse && IsWord(Cur, "Else"))) {
+        args.Add(ParseExpr());
+        if (IsOp(Cur, ",")) { pos++; continue; }
+        break;
+      }
+      ExpectInlineEnd(allowElse);
+      return new CommandSt { Line = curLine, Name = cmd, Args = args };
     }
 
     St ParseFor() {
@@ -578,7 +746,28 @@ namespace QmModern {
       idx++;
       d.Body = ParseBlock("END SUB", "END FUNCTION");
       Expect(d.IsFunction ? "END FUNCTION" : "END SUB", curLine, d.IsFunction ? "End Function" : "End Sub");
+      CollectDimNames(d.Body, d.Locals);
       Defs[d.Name] = d;
+    }
+
+    // Dim 是子程序级静态声明：即使位于不会执行的分支里，也必须在进入调用时预声明为局部变量
+    static void CollectDimNames(Block b, HashSet<string> names) {
+      if (b == null) return;
+      foreach (St st in b.Stmts) {
+        DimSt ds = st as DimSt;
+        if (ds != null) { foreach (string n in ds.Names) names.Add(n); continue; }
+        IfSt ifs = st as IfSt;
+        if (ifs != null) {
+          foreach (var br in ifs.Branches) CollectDimNames(br.Value, names);
+          CollectDimNames(ifs.ElseBody, names);
+          continue;
+        }
+        ForSt fs = st as ForSt; if (fs != null) { CollectDimNames(fs.Body, names); continue; }
+        DoSt dos = st as DoSt; if (dos != null) { CollectDimNames(dos.Body, names); continue; }
+        WhileSt ws = st as WhileSt; if (ws != null) { CollectDimNames(ws.Body, names); continue; }
+        SelectSt sel = st as SelectSt;
+        if (sel != null) { foreach (SelectClause c in sel.Clauses) CollectDimNames(c.Body, names); }
+      }
     }
 
     // ---- 表达式 ----
@@ -1054,6 +1243,9 @@ namespace QmModern {
       if (d.IsFunction) {
         sc.Declared.Add(d.Name);
         sc.Values[d.Name] = 0.0;
+      }
+      foreach (string local in d.Locals) {
+        if (sc.Declared.Add(local) && !sc.Values.ContainsKey(local)) sc.Values[local] = 0.0;
       }
       _scopes.Add(sc);
       try {
