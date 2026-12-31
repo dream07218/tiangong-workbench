@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Media;
@@ -89,6 +90,8 @@ namespace QmModern {
     public static int PomoBreak = 5;
     public static int JiggleSec = 60;
     public static string Selected = "clicker";
+    public static bool UpdateCheckOnStartup = true;
+    public static string LoadWarning = "";
 
     // 测试 / 离屏截图用：可重定向配置文件并禁止读写真实配置
     public static string OverridePath = null;
@@ -124,10 +127,44 @@ namespace QmModern {
       ResetAppearance();
       ClickerBtn = 0; ClickerMs = 50; PagerKey = 34; PagerSec = 5; RepeatKey = 70; RepeatMs = 50;
       PomoWork = 45; PomoBreak = 5; JiggleSec = 60; Selected = "clicker";
+      UpdateCheckOnStartup = true;
+    }
+
+    static bool ParseConfigFile(string file) {
+      UiVersion = 0;
+      int recognized = 0;
+      foreach (string line in File.ReadAllLines(file)) {
+        int i = line.IndexOf('=');
+        if (i <= 0) continue;
+        string k = line.Substring(0, i).Trim(); string v = line.Substring(i + 1).Trim();
+        int n; bool ok = int.TryParse(v, out n);
+        switch (k) {
+          case "ui_version": if (ok) { UiVersion = n; recognized++; } break;
+          case "theme": ThemeName = v == "light" ? "light" : "dark"; recognized++; break;
+          case "accent": AccentHex = v.Length == 0 ? "" : (Theme.NormalizeHex(v) ?? AccentHex); recognized++; break;
+          case "pattern": if (v == "dots" || v == "grid" || v == "lines" || v == "none") Pattern = v; recognized++; break;
+          case "brand": { string bn = CleanText(v, 12); if (bn.Length > 0) BrandName = bn; recognized++; break; }
+          case "brand_meta": BrandMeta = CleanText(v, 40); recognized++; break;
+          case "side_width": if (ok) SideWidth = Math.Max(176, Math.Min(280, n)); recognized++; break;
+          case "clicker_btn": if (ok) ClickerBtn = Math.Max(0, Math.Min(1, n)); recognized++; break;
+          case "clicker_ms": if (ok) ClickerMs = Math.Max(5, Math.Min(60000, n)); recognized++; break;
+          case "pager_key": if (ok && n > 0 && n < 255) PagerKey = n; recognized++; break;
+          case "pager_sec": if (ok) PagerSec = Math.Max(1, Math.Min(3600, n)); recognized++; break;
+          case "repeat_key": if (ok && n > 0 && n < 255) RepeatKey = n; recognized++; break;
+          case "repeat_ms": if (ok) RepeatMs = Math.Max(5, Math.Min(60000, n)); recognized++; break;
+          case "pomo_work": if (ok) PomoWork = Math.Max(1, Math.Min(180, n)); recognized++; break;
+          case "pomo_break": if (ok) PomoBreak = Math.Max(1, Math.Min(120, n)); recognized++; break;
+          case "jiggle_sec": if (ok) JiggleSec = Math.Max(10, Math.Min(300, n)); recognized++; break;
+          case "selected": if (!string.IsNullOrEmpty(v) && Tools.Get(v) != null) Selected = v; recognized++; break;
+          case "update_check_on_startup": if (v == "0" || v == "1") UpdateCheckOnStartup = v == "1"; recognized++; break;
+        }
+      }
+      return recognized > 0;
     }
 
     public static void Load() {
       if (SuppressLoad) return;
+      LoadWarning = "";
       try {
         bool migratedFile = false;
         string file = PathCfg;
@@ -135,31 +172,19 @@ namespace QmModern {
           if (File.Exists(LegacyPathCfg)) { file = LegacyPathCfg; migratedFile = true; }
           else return;
         }
-        UiVersion = 0;
-        foreach (string line in File.ReadAllLines(file)) {
-          int i = line.IndexOf('=');
-          if (i <= 0) continue;
-          string k = line.Substring(0, i).Trim(); string v = line.Substring(i + 1).Trim();
-          int n; bool ok = int.TryParse(v, out n);
-          switch (k) {
-            case "ui_version": if (ok) UiVersion = n; break;
-            case "theme": ThemeName = v == "light" ? "light" : "dark"; break;
-            case "accent": AccentHex = v.Length == 0 ? "" : (Theme.NormalizeHex(v) ?? AccentHex); break;
-            case "pattern": if (v == "dots" || v == "grid" || v == "lines" || v == "none") Pattern = v; break;
-            case "brand": { string bn = CleanText(v, 12); if (bn.Length > 0) BrandName = bn; break; }
-            case "brand_meta": BrandMeta = CleanText(v, 40); break;
-            case "side_width": if (ok) SideWidth = Math.Max(176, Math.Min(280, n)); break;
-            case "clicker_btn": if (ok) ClickerBtn = n; break;
-            case "clicker_ms": if (ok) ClickerMs = n; break;
-            case "pager_key": if (ok) PagerKey = n; break;
-            case "pager_sec": if (ok) PagerSec = n; break;
-            case "repeat_key": if (ok) RepeatKey = n; break;
-            case "repeat_ms": if (ok) RepeatMs = n; break;
-            case "pomo_work": if (ok) PomoWork = n; break;
-            case "pomo_break": if (ok) PomoBreak = n; break;
-            case "jiggle_sec": if (ok) JiggleSec = Math.Max(10, Math.Min(300, n)); break;
-            case "selected": Selected = v; break;
+        string loadError = null;
+        try {
+          if (!ParseConfigFile(file)) { loadError = "配置为空或没有可识别字段"; ResetAllForShot(); }
+        }
+        catch (Exception ex) { loadError = ex.Message; ResetAllForShot(); }
+        if (loadError != null) {
+          string bak = file + ".bak";
+          bool recovered = false;
+          if (File.Exists(bak)) {
+            try { if (ParseConfigFile(bak)) recovered = true; else ResetAllForShot(); }
+            catch { ResetAllForShot(); }
           }
+          LoadWarning = recovered ? "配置文件损坏，已从备份恢复设置。" : "配置文件读取失败，已使用默认设置。";
         }
         // 旧版默认品牌与年份字样迁移到「天工」；用户自定义的品牌 / 主题 / 色号 / 工具参数原样保留
         if (UiVersion < 4) {
@@ -167,25 +192,39 @@ namespace QmModern {
           if (BrandMeta.IndexOf("QMACRO", StringComparison.OrdinalIgnoreCase) >= 0 || BrandMeta.IndexOf("2014", StringComparison.Ordinal) >= 0) BrandMeta = "TIANGONG · AUTOMATION SUITE";
           UiVersion = 4;
           Save();
-        } else if (migratedFile) {
+        } else if (migratedFile || loadError != null) {
           Save();
         }
-      } catch { }
+      } catch { LoadWarning = "配置文件读写异常，已使用默认设置。"; }
     }
 
     public static void Save() {
       if (SuppressSave) return;
       try {
-        Directory.CreateDirectory(Path.GetDirectoryName(PathCfg));
+        string cfg = PathCfg;
+        Directory.CreateDirectory(Path.GetDirectoryName(cfg));
         string bn = CleanText(BrandName, 12); if (bn.Length == 0) bn = "天工";
         string bm = CleanText(BrandMeta, 40);
-        File.WriteAllLines(PathCfg, new string[] {
+        string[] lines = new string[] {
           "ui_version=4", "theme=" + ThemeName, "accent=" + (AccentHex ?? ""), "pattern=" + (Pattern ?? "dots"),
           "brand=" + bn, "brand_meta=" + bm, "side_width=" + SideWidth,
           "clicker_btn=" + ClickerBtn, "clicker_ms=" + ClickerMs,
           "pager_key=" + PagerKey, "pager_sec=" + PagerSec, "repeat_key=" + RepeatKey, "repeat_ms=" + RepeatMs,
-          "pomo_work=" + PomoWork, "pomo_break=" + PomoBreak, "jiggle_sec=" + JiggleSec, "selected=" + Selected
-        });
+          "pomo_work=" + PomoWork, "pomo_break=" + PomoBreak, "jiggle_sec=" + JiggleSec, "selected=" + Selected,
+          "update_check_on_startup=" + (UpdateCheckOnStartup ? "1" : "0")
+        };
+        // 原子写入：先写临时文件，再替换目标并保留 .bak，避免断电/崩溃截断配置
+        string tmp = cfg + ".tmp";
+        File.WriteAllLines(tmp, lines, new UTF8Encoding(false));
+        if (File.Exists(cfg)) {
+          try { File.Replace(tmp, cfg, cfg + ".bak", true); }
+          catch {
+            File.Copy(tmp, cfg, true);
+            try { File.Delete(tmp); } catch { }
+          }
+        } else {
+          File.Move(tmp, cfg);
+        }
       } catch { }
     }
   }
@@ -272,7 +311,7 @@ namespace QmModern {
           host.ScriptDirectory = scriptDir ?? "";
           QInterpreter it = new QInterpreter(code, host);
           it.RepeatType = repeatType; it.RepeatNumber = repeatNumber;
-          it.TraceSink = delegate (string tx) { Program.Log("Q Trace: " + tx); };
+          it.TraceSink = delegate (string tx) { Program.Log("Q Trace: <" + (tx == null ? 0 : tx.Length) + " chars>"); };
           it.Run();
         } catch (QStopException) { result = "已手动停止"; }
         catch (QEndScriptException) { result = "脚本执行结束"; }

@@ -8,7 +8,7 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=1
 EnableWindow=
-MacroID=79ee1a60-6e7e-410a-93a6-5d1bcf30be4e
+MacroID=16779c23-4422-4749-9e2c-cc2d51b7707c
 Description=自动备份功能说明
 Enable=0
 AutoRun=0
@@ -21,32 +21,23 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-.
-【功能说明】.
-在主界面点击[设置]按钮可以设置自动备份的方法.
-自动备份会在每次编辑脚本和保存脚本时将脚本自动备份.
-避免停电等意外故障导致的脚本丢失.
-.
-.
+自动备份功能说明 · 天工工作台原创示例脚本（MIT）
 
 [Script]
-Call 功能介绍()
-Call 如何使用备份文件()
-EndScript 
-Sub 功能介绍()
-    Txt="大家好,我是按键精灵,今天我要给大家介绍一下如何使用按键精灵提供的自动备份功能"&vbcrlf
-    Txt=Txt& "在主界面点击[设置]按钮可以设置自动备份的方法。"&vbcrlf
-    Txt=Txt& "1、提供这个功能可以更好的为你脚本做备份,避免停电等意外故障导致的脚本丢失！！"&vbcrlf
-    Txt=Txt& "2、备份功能使用情况："&vbcrlf
-    Txt=Txt& "a、会在保存脚本时自动备份一次。"&vbcrlf
-    Txt=Txt& "b、会在修改脚本时自动备份一次。"&vbcrlf
-    Txt=Txt& "c、备份出来的文件名按顺序序号排列保存在[自动备份]目录里，提供了十次备份记录！！"&vbcrlf
-    Txt=Txt& "d、在自动备份目录下点鼠标右键，选择刷新列表，即可看到最近备份的文件"&vbcrlf
-    Txt=Txt& "访问按键精灵官网提供的知识库，学习自动备份功能的设置技巧。"
+// 说明工作台的自动备份机制，并打开备份目录供查看
+Call 备份说明()
+Call 如何恢复()
+EndScript
+
+Sub 备份说明()
+    Txt = "天工工作台会在保存脚本时把上一版内容备份到「自动备份」目录。" & VbCrLf
+    Txt = Txt & "最多保留 10 份历史备份，后缀名为 .bak，按时间顺序编号。" & VbCrLf
+    Txt = Txt & "遇到误删或改错时，可以从这里找回之前的版本。"
     MessageBox Txt
 End Sub
-Sub 如何使用备份文件()
-    MessageBox "保存的备份文件后缀名默认为.bak。在使用备份文件时，只要将备份文件的后缀名改为.Q就可以使用了"
+
+Sub 如何恢复()
+    MessageBox "需要恢复时，把对应的 .bak 文件复制一份并将后缀改为 .Q，即可在脚本库中打开。"
     Call RunApp(Plugin.Sys.GetDir(0) & "\QMScript\自动备份")
-    MessageBox "介绍结束，大家可以自己动手体验一下~"
+    MessageBox "接下来可以自己动手整理一份重要脚本试试看。"
 End Sub

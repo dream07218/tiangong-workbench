@@ -1,5 +1,4 @@
 [General]
-Description=随机密码生成并复制到剪贴板
 SyntaxVersion=2
 BeginHotkey=121
 BeginHotkeyMod=0
@@ -9,7 +8,8 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=1
 EnableWindow=
-MacroID=3F8A21C6
+MacroID=2d17be6f-7475-4271-9f11-a66e51c90118
+Description=随机密码生成（12 位）
 Enable=0
 AutoRun=0
 [Repeat]
@@ -21,35 +21,16 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-===日常应用===.
-【功能说明】.
-生成随机密码并自动复制到剪贴板，适合注册账号、临时密码.
-【使用说明】.
-1、点「运行」或按 F10 启动，按 F12 停止.
-2、脚本属性里可改长度（8-48）和字符类型.
-3、运行后弹窗显示密码，并已复制到剪贴板，直接 Ctrl+V 粘贴.
+随机密码生成（12 位） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-UserVar ChangDu=16 "密码长度（8-48）"
-UserVar LeiXing=DropList{"字母 + 数字":0|"字母 + 数字 + 符号":1|"纯数字":2|"纯字母":3}=0 "字符类型"
-If ChangDu < 8 Then
-    ChangDu = 8
-End If
-If ChangDu > 48 Then
-    ChangDu = 48
-End If
-ZiFu = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-If LeiXing = 1 Then
-    ZiFu = ZiFu & "!@#$%^&*-_=+"
-ElseIf LeiXing = 2 Then
-    ZiFu = "23456789"
-ElseIf LeiXing = 3 Then
-    ZiFu = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
-End If
+// 生成随机密码并写入剪贴板，可调整长度；不含容易混淆的 0/O/1/l/I
+UserVar ChangDu=12 "密码长度"
+ZiFu = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%"
 MiMa = ""
 For i = 1 To ChangDu
     Wei = Int(Rnd() * Len(ZiFu)) + 1
     MiMa = MiMa & Mid(ZiFu, Wei, 1)
 Next
 SetClipboard MiMa
-MessageBox "已生成并复制到剪贴板：" & MiMa
+MessageBox "已生成随机密码并复制到剪贴板：" & VbCrLf & MiMa

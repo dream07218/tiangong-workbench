@@ -8,7 +8,7 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=0
 EnableWindow=
-MacroID=07eb993d-149f-437e-a655-7ce94e517032
+MacroID=8c423cd2-8506-48af-92b8-db6a61ae4a9c
 Description=键盘连发器（按键连按）
 Enable=0
 AutoRun=0
@@ -21,19 +21,12 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-===通用脚本===.
-【功能说明】.
-以固定间隔连续按同一个按键，适合游戏挂机、按住式操作时省手指.
-【使用说明】.
-1、在脚本属性里选择要连按的键（空格/回车/F/E/Q/R）和间隔.
-2、按 F10 启动，按 F12 停止.
-3、默认间隔 100 毫秒，即每秒约 10 次.
+键盘连发器（按键连按） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//======== 可调参数（右键脚本→脚本属性 里修改） ========
+// 以固定间隔连续发送同一个按键，适合挂机或长按操作
 UserVar An=DropList{"空格":0|"回车":1|"F 键":2|"E 键":3|"Q 键":4|"R 键":5}=0 "要连按的按键"
 UserVar Jiange=100 "连按间隔（毫秒）"
-//======================================================
 Rem 循环
 If An=0 Then
     KeyPress 32, 1

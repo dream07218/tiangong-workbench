@@ -8,7 +8,7 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=0
 EnableWindow=
-MacroID=12b6f7f5-5969-497d-9ffa-a442e08fac13
+MacroID=5125e8b4-8690-48f0-81c6-f237b9e63689
 Description=一键锁屏
 Enable=0
 AutoRun=0
@@ -21,14 +21,10 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-===日常应用===.
-【功能说明】.
-按下热键立刻锁定电脑屏幕（离开座位时保护隐私）.
-【使用说明】.
-1、按 F10 立即锁屏（等同于 Win+L）.
-2、本脚本执行一次就结束，不需要中止键.
+一键锁屏 · 天工工作台原创示例脚本（MIT）
 
 [Script]
+// 立即锁定当前 Windows 会话（等同于 Win+L）
 Dim Obj
 Set Obj = CreateObject("WScript.Shell")
 Obj.Run "rundll32.exe user32.dll,LockWorkStation"

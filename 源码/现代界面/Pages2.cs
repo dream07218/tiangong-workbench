@@ -249,6 +249,7 @@ namespace QmModern {
     TextBlock _stats;
     TextBlock _updateStatus, _adminStatus;
     Button _updateBtn, _downloadBtn, _adminBtn;
+    CheckBox _autoUpdateCheck;
     string _latestUrl = UpdateChecker.ReleasesUrl;
     Border _themeDark, _themeLight;
     ScrollViewer _body;
@@ -334,6 +335,15 @@ namespace QmModern {
       _downloadBtn.Margin = new Thickness(10, 0, 0, 0);
       upBtns.Children.Add(_downloadBtn);
       upd.Children.Add(upBtns);
+      _autoUpdateCheck = new CheckBox();
+      _autoUpdateCheck.Content = "启动时自动检查更新（每 24 小时最多请求一次）";
+      _autoUpdateCheck.IsChecked = Config.UpdateCheckOnStartup;
+      _autoUpdateCheck.Foreground = Theme.Text2;
+      _autoUpdateCheck.FontSize = 12;
+      _autoUpdateCheck.Margin = new Thickness(0, 12, 0, 0);
+      _autoUpdateCheck.Checked += delegate { Config.UpdateCheckOnStartup = true; Config.Save(); };
+      _autoUpdateCheck.Unchecked += delegate { Config.UpdateCheckOnStartup = false; Config.Save(); };
+      upd.Children.Add(_autoUpdateCheck);
       Append(card46, upd);
       stack.Children.Add(card46);
 
@@ -394,7 +404,7 @@ namespace QmModern {
 
     public void ApplyUpdateInfo(UpdateInfo info) {
       if (_updateStatus == null || info == null) return;
-      if (!string.IsNullOrEmpty(info.HtmlUrl)) _latestUrl = info.HtmlUrl;
+      if (!string.IsNullOrEmpty(info.HtmlUrl) && UpdateChecker.IsAllowedReleaseUrl(info.HtmlUrl)) _latestUrl = info.HtmlUrl;
       if (!string.IsNullOrEmpty(info.Error)) {
         _updateStatus.Text = info.Error;
         _updateStatus.Foreground = Theme.Warn;

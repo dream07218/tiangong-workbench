@@ -8,8 +8,8 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=1
 EnableWindow=
-MacroID=018f6f7a-9435-4fb5-9324-938f4727f253
-Description=WQM-一键听歌
+MacroID=6383d7d9-b6d1-442c-8f2b-5866d3b2c721
+Description=WQM-一键听歌（旧版网页插件）
 Enable=0
 AutoRun=0
 [Repeat]
@@ -21,23 +21,16 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
+WQM-一键听歌（旧版网页插件） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//
-UserVar diange="katy perry" "输入歌名"
+// 旧版网页插件示例：打开音乐搜索页，输入歌名并点击搜索
+UserVar diange="轻音乐" "输入歌名"
 Delay 200
-//获取浏览器进程ID
-Call Plugin.Web.Bind("WQM.exe")
-//跳转网页
-Call Plugin.Web.Go("http://mp3.baidu.com/")
+Call Plugin.Web.Bind("wqm.exe")
+Call Plugin.Web.Go("https://music.163.com/")
 Delay 500
-//在网页查询框中输入歌名
-Call Plugin.Web.HtmlInput(diange,"id:ww")
+Call Plugin.Web.HtmlInput(diange, "id:ww")
 Delay 500
-//点击搜索
-Call Plugin.Web.HtmlClick("tag:INPUT&value:百度一下")
+Call Plugin.Web.HtmlClick("tag:INPUT&value:搜索")
 Delay 1500
-//点击试听
-Call Plugin.Web.HtmlClick("tag:A&txt:试听&index:0")
-Call Plugin.Web.Tips("音乐播放中，请欣赏！")
-

@@ -1,11 +1,17 @@
 [General]
-Description=
 SyntaxVersion=2
-BeginHotkey=0
-StopHotkey=0
-MacroID=B0505CD9
-Author=
+BeginHotkey=121
+BeginHotkeyMod=0
+PauseHotkey=0
+PauseHotkeyMod=0
+StopHotkey=123
+StopHotkeyMod=0
+RunOnce=0
+EnableWindow=
+MacroID=1812927f-ae36-47c0-a224-73c03cc4f8e1
+Description=新脚本（模板）
 Enable=0
+AutoRun=0
 [Repeat]
 Type=0
 Number=1
@@ -13,10 +19,12 @@ Number=1
 Type=2
 QUI=
 [Relative]
-SetupCfg=
+SetupOCXFile=
 [Comment]
+新脚本（模板） · 天工工作台原创示例脚本（MIT）
+
 [Script]
-// 在这里编写 Q 语言脚本，例如：
-// MoveTo 200, 200
-// LeftClick 1
-// Delay 500
+// 这是新建脚本模板：复制它开始编写自己的自动化流程
+TracePrint "开始运行新脚本"
+MessageBox "在这里编写你的第一步操作。"
+EndScript

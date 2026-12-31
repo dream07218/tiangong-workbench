@@ -59,8 +59,27 @@ namespace QmModern {
       GC.KeepAlive(mtx);
     }
 
+    static readonly object LogLock = new object();
+    public static string LogPath {
+      get {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TianGong", "logs", "app.log");
+      }
+    }
     public static void Log(string msg) {
-      try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "TianGong.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg + "\r\n"); } catch { }
+      try {
+        lock (LogLock) {
+          string path = LogPath;
+          string dir = Path.GetDirectoryName(path);
+          if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+          FileInfo fi = new FileInfo(path);
+          if (fi.Exists && fi.Length > 256 * 1024) {
+            string old = path + ".1";
+            try { if (File.Exists(old)) File.Delete(old); File.Move(path, old); } catch { }
+          }
+          if (msg != null && msg.Length > 1200) msg = msg.Substring(0, 1200) + "…";
+          File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + "\r\n");
+        }
+      } catch { }
     }
 
     static void Shot(string dir) {

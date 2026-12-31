@@ -83,7 +83,22 @@ namespace QmModern {
       all.Add("[Script]");
       all.AddRange(CodeLines);
       if (CodeLines.Count == 0 || CodeLines[CodeLines.Count - 1].Length != 0) all.Add(""); // 末尾空行，和原生一致
-      File.WriteAllText(path, string.Join("\r\n", all.ToArray()), Gbk);
+      string tmp = path + ".tmp";
+      try {
+        File.WriteAllText(tmp, string.Join("\r\n", all.ToArray()), Gbk);
+        if (File.Exists(path)) {
+          try { File.Replace(tmp, path, path + ".bak", true); }
+          catch {
+            File.Copy(tmp, path, true);
+            try { File.Delete(tmp); } catch { }
+          }
+        } else {
+          File.Move(tmp, path);
+        }
+      } catch {
+        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        throw;
+      }
       FilePath = path;
     }
     #endregion

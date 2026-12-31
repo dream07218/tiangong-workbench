@@ -8,8 +8,8 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=1
 EnableWindow=
-MacroID=b601023999384c3c9b49449c1ae63d76
-Description=定时自动保存（向当前窗口发送 Ctrl+S）
+MacroID=ebceb64d-3840-4a4b-9360-0c62434dda92
+Description=定时自动保存（保存提醒）
 Enable=0
 AutoRun=0
 [Repeat]
@@ -21,29 +21,15 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-===效率工具===.
-【功能说明】.
-每隔一段时间自动向当前前台窗口发送一次 Ctrl+S，防止写文档、写代码时忘记保存。.
-【使用说明】.
-1、先切到需要自动保存的编辑窗口（Word / WPS / 记事本 / VS Code 等支持 Ctrl+S 的软件）；.
-2、按 F10 启动，启动 3 秒后开始第一次保存，之后按设定间隔循环；按 F12 停止；.
-3、参数可调保存间隔秒数，默认 300 秒（5 分钟），最小 10 秒；.
-4、对没有保存功能的窗口不要启用，以免误触其他快捷键。.
+定时自动保存（保存提醒） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//======== 可调参数 ========
-UserVar JianGe=300 "自动保存间隔（秒），默认 300 = 5 分钟"
-//==========================
-If JianGe < 10 Then
-    JianGe = 10
-End If
-DengDai = JianGe * 1000
+// 每 15 分钟提醒一次按 Ctrl+S 保存当前文档，避免忙碌时忘记保存
+UserVar Jiange=15 "提醒间隔（分钟）"
+Rem 循环
+For Jiange
+    Delay 60000
+Next
+MessageBox "已经过 " & Jiange & " 分钟，记得按 Ctrl+S 保存当前文档。"
 Delay 3000
-Rem XunHuan
-KeyDown 17, 1
-Delay 40
-KeyPress 83, 1
-Delay 40
-KeyUp 17, 1
-Delay DengDai
-Goto XunHuan
+Goto 循环

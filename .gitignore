@@ -7,6 +7,8 @@
 dist/
 dist-again/
 dist-app/
+dist-e2e/
+dist-signed/
 installer/payload.zip
 installer/uninstaller.exe
 installer/*.nupkg

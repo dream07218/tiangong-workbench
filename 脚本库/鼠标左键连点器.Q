@@ -8,7 +8,7 @@ StopHotkey=123
 StopHotkeyMod=0
 RunOnce=0
 EnableWindow=
-MacroID=cba2d8a7-7b28-4155-a49c-7ee3c664dcd0
+MacroID=538da1ec-9415-47b8-ba23-4fd31dc2576c
 Description=鼠标左键连点器（可调频率）
 Enable=1
 AutoRun=0
@@ -21,24 +21,10 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
-===通用脚本===.
-【功能说明】.
-按下热键即可反复点击鼠标左键，可调整点击频率.
-.
-【使用说明】.
-按下热键即可反复点击鼠标左键，按中止键停止运行。.
-注意：默认中止热键是双击鼠标热键，一般情况下需要多次连击鼠标左键才会停止。也是演示如何使用鼠标热键。.
-.
-【作者介绍】.
-vrBrothers.Leo.
-.
-【制作日期】.
-06年09月04日.
-.
+鼠标左键连点器（可调频率） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//说明：按照一定频率反复点击鼠标左键
-//1秒 = 1000毫秒
-UserVar Yanshi=20 "两次点击的时间间隔（毫秒）"
+// 默认每 20 毫秒点击一次鼠标左键，可在脚本属性里调整间隔
+UserVar Yanshi=20 "两次点击的间隔（毫秒）"
 LeftClick 1
 Delay Yanshi

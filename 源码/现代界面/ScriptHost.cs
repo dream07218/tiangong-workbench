@@ -208,7 +208,7 @@ namespace QmModern {
       return Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
     }
 
-    public void Trace(string text) { Program.Log("Q Trace: " + text); }
+    public void Trace(string text) { Program.Log("Q Trace: <" + (text == null ? 0 : text.Length) + " chars>"); }
 
     public int GetPixel(int x, int y) {
       IntPtr dc = Win.GetDC(IntPtr.Zero);

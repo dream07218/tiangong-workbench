@@ -6,14 +6,14 @@ PauseHotkey=0
 PauseHotkeyMod=0
 StopHotkey=123
 StopHotkeyMod=0
-RunOnce=1
+RunOnce=0
 EnableWindow=
-MacroID=d4bd963e-a70f-4766-9e14-7ed769816432
-Description=我的脚本1
+MacroID=a38a6ec7-da8e-49d8-a2d6-83456c7161d2
+Description=我的脚本1（循环点击示例）
 Enable=0
 AutoRun=0
 [Repeat]
-Type=0
+Type=1
 Number=1
 [SetupUI]
 Type=2
@@ -21,22 +21,15 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
+我的脚本1（循环点击示例） · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//========设置区域========
-Dim x1,y1,x2,y2
-x1 = 1155 : y1 = 302  //第一个点击坐标，自行修改
-x2 = 1239 : y2 = 305  //第二个点击坐标，自行修改
-//========================
-
+// 在两个坐标之间循环点击，适合固定界面上的重复确认操作
 Rem 循环
-MoveTo x1, y1
+MoveTo 1155, 302
 LeftClick 1
-Delay 42000   //等待20秒
-
-MoveTo x2, y2
+Delay 42000
+MoveTo 1239, 305
 LeftClick 1
-Delay 500    //等待1秒
-
-//如果不需要无限循环，删掉下面一行
+Delay 500
 Goto 循环

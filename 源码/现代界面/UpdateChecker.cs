@@ -22,6 +22,35 @@ namespace QmModern {
   public static class UpdateChecker {
     public const string LatestApi = "https://api.github.com/repos/dream07218/tiangong-workbench/releases/latest";
     public const string ReleasesUrl = "https://github.com/dream07218/tiangong-workbench/releases";
+    public const string ReleaseUrlPrefix = "https://github.com/dream07218/tiangong-workbench/releases/";
+    public static readonly TimeSpan AutoCheckInterval = TimeSpan.FromHours(24);
+
+    static string AutoCheckStampPath {
+      get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TianGong", "last_update_check.txt"); }
+    }
+
+    public static bool ShouldAutoCheck() {
+      try {
+        string p = AutoCheckStampPath;
+        if (!File.Exists(p)) return true;
+        long ticks;
+        if (!long.TryParse(File.ReadAllText(p).Trim(), out ticks)) return true;
+        DateTime last = new DateTime(ticks, DateTimeKind.Utc);
+        return DateTime.UtcNow - last >= AutoCheckInterval;
+      } catch { return true; }
+    }
+
+    public static void MarkAutoCheck() {
+      try {
+        string p = AutoCheckStampPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(p));
+        File.WriteAllText(p, DateTime.UtcNow.Ticks.ToString());
+      } catch { }
+    }
+
+    public static bool IsAllowedReleaseUrl(string url) {
+      return !string.IsNullOrEmpty(url) && url.StartsWith(ReleaseUrlPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 
     public static string CurrentVersion {
       get {
@@ -50,7 +79,11 @@ namespace QmModern {
         if (d != null) {
           object o;
           if (d.TryGetValue("tag_name", out o) && o != null) info.Tag = o.ToString();
-          if (d.TryGetValue("html_url", out o) && o != null && o.ToString().Length > 0) info.HtmlUrl = o.ToString();
+          if (d.TryGetValue("html_url", out o) && o != null) {
+            string u = o.ToString();
+            // 只接受本项目 GitHub Releases 页面，拒绝 API 被篡改时指向任意外部地址
+            if (IsAllowedReleaseUrl(u)) info.HtmlUrl = u;
+          }
           if (d.TryGetValue("body", out o) && o != null) info.Body = o.ToString();
         }
         info.IsNewer = IsNewer(info.Tag, info.CurrentVersion);

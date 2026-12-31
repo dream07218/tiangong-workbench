@@ -6,6 +6,7 @@
   [string]$Python = 'python',
   [switch]$AppOnly,
   [switch]$KeepWork,
+  [switch]$DevTools,
   [switch]$NoSign,
   [string]$SignTool = $env:TG_SIGNTOOL,
   [string]$CertThumbprint = $env:TG_CERT_THUMBPRINT,
@@ -147,18 +148,23 @@ try {
     '/target:winexe', '/platform:anycpu', ('/pathmap:{0}=/_/repo' -f $root),
     ('/win32icon:{0}' -f $icon), ('/win32manifest:{0}' -f (Join-Path $PSScriptRoot 'setup.manifest'))
   ) + $refs
+  if ($DevTools) {
+    Write-Host 'DEV_TOOLS 测试构建：包含 TIANGONG_TEST_ROOT 沙盒、--ui-smoke、--screenshot 等测试入口；不要作为正式安装包发布。'
+  }
   $source = Join-Path $PSScriptRoot 'Installer.cs'
 
   $helperDir = Join-Path $work 'helper'
   New-Item -ItemType Directory -Force -Path $helperDir | Out-Null
   $uninstaller = Join-Path $helperDir 'uninstaller.exe'
-  Invoke-Csc -CompilerArgs ($common + '/define:UNINSTALLER_BUILD' + ('/out:{0}' -f $uninstaller) + $source) -Label '卸载助手'
+  $uninstallDefines = if ($DevTools) { '/define:UNINSTALLER_BUILD;DEV_TOOLS' } else { '/define:UNINSTALLER_BUILD' }
+  Invoke-Csc -CompilerArgs ($common + $uninstallDefines + ('/out:{0}' -f $uninstaller) + $source) -Label '卸载助手'
 
   $setupWorkDir = Join-Path $work 'setup'
   New-Item -ItemType Directory -Force -Path $setupWorkDir | Out-Null
   $setupName = "TianGong-Workbench-v$Version-Setup.exe"
   $setupWork = Join-Path $setupWorkDir $setupName
-  Invoke-Csc -CompilerArgs ($common + ('/resource:{0},payload.zip' -f $payload) + ('/resource:{0},uninstaller.bin' -f $uninstaller) + ('/out:{0}' -f $setupWork) + $source) -Label '安装程序'
+  $setupDefines = if ($DevTools) { @('/define:DEV_TOOLS') } else { @() }
+  Invoke-Csc -CompilerArgs ($common + $setupDefines + ('/resource:{0},payload.zip' -f $payload) + ('/resource:{0},uninstaller.bin' -f $uninstaller) + ('/out:{0}' -f $setupWork) + $source) -Label '安装程序'
 
   $setup = Join-Path $OutDir $setupName
   Copy-Item -LiteralPath $setupWork -Destination $setup -Force

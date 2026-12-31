@@ -769,6 +769,7 @@ namespace QmModern {
     public string Run() {
       int rounds = 0;
       while (true) {
+        CheckStop();
         RunOnce();
         rounds++;
         if (MaxRounds > 0 && rounds >= MaxRounds) break;

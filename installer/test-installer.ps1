@@ -1,21 +1,37 @@
-﻿param(
+param(
   [string]$Setup = '',
   [switch]$KeepWork
 )
-# 安装器端到端测试：安装 → 运行自测 → 升级保留用户脚本 → 修复安装 → 崩溃恢复 → 卸载清理 → 全用户拒绝
-# 通过 TIANGONG_TEST_ROOT 把注册表、服务目录、快捷方式和日志重定向到临时沙盒，不会修改真实安装。
+# 安装器端到端测试（必须使用 build-installer.ps1 -DevTools 生成的测试构建）：
+# UI smoke → 全新安装（含快捷方式冲突备份/恢复、特殊路径、日志目录）→ 故障注入回滚 → 升级保留用户脚本 →
+# 修复安装 → 崩溃恢复（含非法 journal 拒绝）→ 卸载清理 → 全用户正向安装/卸载 → 非管理员拒绝。
+# 通过 DEV_TOOLS 专用环境变量 TIANGONG_TEST_ROOT 把注册表、服务目录、快捷方式和日志重定向到临时沙盒，不会修改真实安装。
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$ver = ([IO.File]::ReadAllText((Join-Path $root 'VERSION'))).Trim()
 if (-not $Setup) {
-  $ver = ([IO.File]::ReadAllText((Join-Path $root 'VERSION'))).Trim()
-  $Setup = Join-Path $root "dist\TianGong-Workbench-v$ver-Setup.exe"
+  $Setup = Join-Path $root "dist-e2e\TianGong-Workbench-v$ver-Setup.exe"
 }
 $Setup = [IO.Path]::GetFullPath($Setup)
-if (-not (Test-Path -LiteralPath $Setup)) { throw "找不到安装包：$Setup（请先运行 installer\build-installer.ps1）" }
+if (-not (Test-Path -LiteralPath $Setup)) { throw "找不到 DEV_TOOLS 测试安装包：$Setup（请先运行 installer\build-installer.ps1 -DevTools -OutDir dist-e2e）" }
+
+# 防误用：普通发布安装包不包含沙盒后门，直接跑本脚本会写入真实系统；先确认是 DevTools 构建
+$setupBytes = [IO.File]::ReadAllBytes($Setup)
+$needleUnicode = [Text.Encoding]::Unicode.GetBytes('TIANGONG_TEST_ROOT')
+$hasBackdoor = $false
+for ($i = 0; $i -le $setupBytes.Length - $needleUnicode.Length; $i++) {
+  if ($setupBytes[$i] -eq $needleUnicode[0] -and $setupBytes[$i + 1] -eq $needleUnicode[1]) {
+    $ok = $true
+    for ($j = 2; $j -lt $needleUnicode.Length; $j++) { if ($setupBytes[$i + $j] -ne $needleUnicode[$j]) { $ok = $false; break } }
+    if ($ok) { $hasBackdoor = $true; break }
+  }
+}
+if (-not $hasBackdoor) { throw '该安装包不是 DEV_TOOLS 测试构建，拒绝在真实系统上执行沙盒 E2E 测试。' }
 
 $work = Join-Path $env:TEMP ('tg_e2e_' + [guid]::NewGuid().ToString('N'))
 $sandbox = Join-Path $work 'sandbox'
 $testReg = 'HKCU:\Software\TianGongWorkbenchTest'
+$testRegHklm = 'HKLM:\Software\TianGongWorkbenchTest'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $env:TIANGONG_TEST_ROOT = $sandbox
 $script:passCount = 0
@@ -29,11 +45,29 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 function Invoke-Exe([string]$exe, [string[]]$arguments) {
   $quoted = @()
   foreach ($a in $arguments) {
-    if ($a -match '[\s"]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
+    if ($a -match '[\s"&]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
   }
   $argLine = $quoted -join ' '
   $p = Start-Process -FilePath $exe -ArgumentList $argLine -PassThru -Wait -WindowStyle Hidden
   return $p.ExitCode
+}
+
+function Invoke-ExeCapture([string]$exe, [string[]]$arguments) {
+  $quoted = @()
+  foreach ($a in $arguments) {
+    if ($a -match '[\s"&]') { $quoted += ('"' + ($a -replace '"', '\"') + '"') } else { $quoted += $a }
+  }
+  $psi = New-Object Diagnostics.ProcessStartInfo
+  $psi.FileName = $exe
+  $psi.Arguments = $quoted -join ' '
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.CreateNoWindow = $true
+  $p = [Diagnostics.Process]::Start($psi)
+  $out = $p.StandardOutput.ReadToEnd()
+  $p.WaitForExit()
+  return @{ Code = $p.ExitCode; Out = $out.Trim() }
 }
 
 function Invoke-SelfTest([string]$appExe, [string]$scriptDir, [string]$reportPath) {
@@ -55,6 +89,13 @@ function Get-GbkText([string]$path) {
   return [IO.File]::ReadAllText($path, [Text.Encoding]::GetEncoding(936))
 }
 
+function Test-IsAdmin {
+  try {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch { return $false }
+}
+
 # 部分 CI runner 的 %TEMP% 是 8.3 短路径（RUNNER~1），比较注册表 InstallLocation 前统一展开为长路径。
 if (-not ('TgNativePath' -as [type])) {
   Add-Type -TypeDefinition @'
@@ -66,7 +107,7 @@ public static class TgNativePath {
   static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint bufferLength);
   public static string Long(string path) {
     if (string.IsNullOrEmpty(path)) return path;
-    StringBuilder sb = new StringBuilder(1024);
+    StringBuilder sb = new StringBuilder(4096);
     uint n = GetLongPathName(path, sb, (uint)sb.Capacity);
     return n > 0 ? sb.ToString(0, (int)n) : path;
   }
@@ -79,38 +120,67 @@ function Get-LongPath([string]$path) {
 }
 
 try {
-  # 清理可能残留的测试注册表键
   if (Test-Path -LiteralPath $testReg) { Remove-Item -LiteralPath $testReg -Recurse -Force }
-  $ver = ([IO.File]::ReadAllText((Join-Path $root 'VERSION'))).Trim()
+  $isAdmin = Test-IsAdmin
+  if ($isAdmin -and (Test-Path -LiteralPath $testRegHklm)) { Remove-Item -LiteralPath $testRegHklm -Recurse -Force }
   $service = Join-Path $sandbox 'service'
   $deskLnk = Join-Path $sandbox 'shortcuts\desktop\天工工作台.lnk'
   $menuLnk = Join-Path $sandbox 'shortcuts\programs\天工工作台\天工工作台.lnk'
+  $gbk = [Text.Encoding]::GetEncoding(936)
 
-  # ---------- 1. 全新安装（含桌面/开始菜单快捷方式、注册表、守护目录） ----------
-  $app1 = Join-Path $work 'app1'
-  $code = Invoke-Exe $Setup @('--silent-install', $app1)
-  Check '全新静默安装返回 0' ($code -eq 0) "exit=$code"
+  # ---------- 0. GUI smoke：依次构造/释放安装、卸载、高对比度安装/卸载窗体（仅 DevTools 可用） ----------
+  $code = Invoke-Exe $Setup @('--ui-smoke')
+  Check '图形安装/卸载向导构造与高对比度 smoke' ($code -eq 0) "exit=$code"
+
+  # ---------- 1. 全新安装（冲突快捷方式备份、特殊路径、日志） ----------
+  $app1 = Join-Path $work '应用 100% & 测试'
   $appExe1 = Join-Path $app1 '天工工作台.exe'
+  $originalUserLnkHash = ''
+  $code = Invoke-Exe $Setup @('--test-create-shortcut', $deskLnk, 'C:\Windows\notepad.exe')
+  Check '预置用户已有桌面快捷方式（用于冲突备份/恢复测试）' ($code -eq 0 -and (Test-Path -LiteralPath $deskLnk)) "exit=$code"
+  if (Test-Path -LiteralPath $deskLnk) { $originalUserLnkHash = (Get-FileHash -LiteralPath $deskLnk -Algorithm SHA256).Hash }
+
+  $code = Invoke-Exe $Setup @('--silent-install', $app1)
+  Check '全新静默安装（含空格/中文/%/& 路径）返回 0' ($code -eq 0) "exit=$code"
   Check '主程序、清单、使用说明已安装' ((Test-Path -LiteralPath $appExe1) -and (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')) -and (Test-Path -LiteralPath (Join-Path $app1 '使用说明.md')))
   Check '卸载助手与修复入口已写入服务目录' ((Test-Path -LiteralPath (Join-Path $service 'uninstall.exe')) -and (Test-Path -LiteralPath (Join-Path $service 'setup.exe')))
   Check '未残留安装恢复日志' (-not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
   Check '沙盒桌面快捷方式已创建' (Test-Path -LiteralPath $deskLnk)
   Check '沙盒开始菜单快捷方式已创建' (Test-Path -LiteralPath $menuLnk)
+  $targetFile = Join-Path $work 'desk_target.txt'
+  $null = Invoke-Exe $Setup @('--test-shortcut-target', $deskLnk, $targetFile)
+  $deskTarget = if (Test-Path -LiteralPath $targetFile) { [IO.File]::ReadAllText($targetFile, [Text.Encoding]::UTF8).Trim() } else { '' }
+  Check '冲突桌面快捷方式已指向天工工作台并保存原备份' ($deskTarget -ieq $appExe1 -and (Test-Path -LiteralPath ($deskLnk + '.tiangong-backup'))) "target=$deskTarget"
   $reg = Get-ItemProperty -LiteralPath "$testReg\Uninstall" -ErrorAction SilentlyContinue
   $modifyOk = $reg.ModifyPath -and ($reg.ModifyPath -like '*--repair-ui*')
   $noLegacyFlags = ($null -eq $reg.PSObject.Properties['NoModify']) -and ($null -eq $reg.PSObject.Properties['NoRepair'])
   $locationOk = ((Get-LongPath $reg.InstallLocation).TrimEnd('\') -ieq (Get-LongPath $app1).TrimEnd('\'))
   Check '注册表记录版本/位置/修复入口' ($reg -and $reg.DisplayVersion -eq $ver -and $locationOk -and $modifyOk -and $noLegacyFlags) "ver=$($reg.DisplayVersion) loc=$($reg.InstallLocation)"
   $logPath = Join-Path $sandbox 'logs\setup.log'
-  Check '日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
+  Check '安装日志写入应用数据目录（非 %TEMP%）' (Test-Path -LiteralPath $logPath)
   $st = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest1.txt')
-  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 34) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
+  Check '已安装主程序自测全部通过' ($st.Code -eq 0 -and $st.Fail -eq 0 -and $st.Pass -ge 36) ("PASS=$($st.Pass) FAIL=$($st.Fail)")
   Check '自测报告版本号与程序版本一致' ($st.Header -like "*v$ver*") $st.Header
+  $appLog = Join-Path $env:LOCALAPPDATA 'TianGong\logs\app.log'
+  Check '主程序日志写入 %LOCALAPPDATA%\\TianGong\\logs' (Test-Path -LiteralPath $appLog)
+
+  # ---------- 1b. 故障注入：注册表写入后强制失败，验证文件/清单/快捷方式/注册表完整回滚 ----------
+  $faultApp = Join-Path $work '故障回滚 100% & 应用'
+  $env:TIANGONG_TEST_FAULT = 'after-registry'
+  try { $code = Invoke-Exe $Setup @('--silent-install', $faultApp, '--no-desktop') }
+  finally { Remove-Item Env:TIANGONG_TEST_FAULT -ErrorAction SilentlyContinue }
+  Check '注入故障的安装返回非 0' ($code -ne 0) "exit=$code"
+  Check '故障回滚清除新目录中的半安装文件' (-not (Test-Path -LiteralPath (Join-Path $faultApp '天工工作台.exe')) -and -not (Test-Path -LiteralPath (Join-Path $faultApp '.tiangong-manifest.tsv')))
+  Check '故障回滚不影响原有安装与恢复日志清理' ((Test-Path -LiteralPath $appExe1) -and (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')) -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
+  $regAfterFault = Get-ItemProperty -LiteralPath "$testReg\Uninstall" -ErrorAction SilentlyContinue
+  $locAfterFault = if ($regAfterFault) { ((Get-LongPath $regAfterFault.InstallLocation).TrimEnd('\') -ieq (Get-LongPath $app1).TrimEnd('\')) } else { $false }
+  $null = Invoke-Exe $Setup @('--test-shortcut-target', $deskLnk, $targetFile)
+  $deskTargetAfterFault = if (Test-Path -LiteralPath $targetFile) { [IO.File]::ReadAllText($targetFile, [Text.Encoding]::UTF8).Trim() } else { '' }
+  Check '故障回滚恢复注册表与快捷方式原状态' ($locAfterFault -and ($deskTargetAfterFault -ieq $appExe1) -and (Test-Path -LiteralPath $menuLnk)) "regLoc=$($regAfterFault.InstallLocation) lnk=$deskTargetAfterFault"
 
   # ---------- 2. 升级安装：保留用户修改/新增的脚本 ----------
   $official = Get-ChildItem -LiteralPath (Join-Path $app1 '脚本库') -Filter '*.Q' -File | Sort-Object Name | Select-Object -First 1
   $marker = "`r`n// e2e-user-edit-marker`r`n"
-  $gbk = [Text.Encoding]::GetEncoding(936)
   [IO.File]::AppendAllText($official.FullName, $marker, $gbk)
   $custom = Join-Path $app1 '脚本库\我的自定义脚本.Q'
   [IO.File]::WriteAllText($custom, "TracePrint 1`r`nEndScript`r`n", $gbk)
@@ -128,11 +198,19 @@ try {
   Check '修复安装恢复官方脚本内容' (-not $afterRepair.Contains('e2e-user-edit-marker')) $official.Name
   Check '修复安装保留用户新增脚本' (Test-Path -LiteralPath $custom)
   $st2 = Invoke-SelfTest $appExe1 (Join-Path $app1 '脚本库') (Join-Path $work 'selftest2.txt')
-  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 34) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
+  Check '修复后自测全部通过' ($st2.Code -eq 0 -and $st2.Fail -eq 0 -and $st2.Pass -ge 36) ("PASS=$($st2.Pass) FAIL=$($st2.Fail)")
 
-  # ---------- 4. 崩溃恢复：按 pending-install.txt 回滚被替换/新建文件并清理临时目录 ----------
+  # ---------- 4. 崩溃恢复：非法 journal 拒绝；合法 journal 回滚文件并清理临时目录 ----------
+  $unsafeDir = Join-Path $work 'unsafe_target'
+  New-Item -ItemType Directory -Force -Path $unsafeDir | Out-Null
+  [IO.File]::WriteAllText((Join-Path $unsafeDir 'keep.txt'), 'DO-NOT-TOUCH', [Text.Encoding]::UTF8)
+  New-Item -ItemType Directory -Force -Path $service | Out-Null
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($unsafeDir, $unsafeDir, ''), (New-Object Text.UTF8Encoding($false)))
+  $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'no_such_app'))
+  Check '非法 journal（备份不在临时目录）被拒绝且不影响目标目录' ($code -eq 2 -and (Test-Path -LiteralPath (Join-Path $unsafeDir 'keep.txt')) -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
+
   $rec = Join-Path $work 'recover_app'
-  $bak = Join-Path $work 'recover_backup'
+  $bak = Join-Path $env:TEMP ('TianGongBackup-e2e-' + [guid]::NewGuid().ToString('N'))
   $crashStage = Join-Path $env:TEMP ('TianGongStage-e2e-crash-' + [guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $rec, $bak, $crashStage | Out-Null
   [IO.File]::WriteAllText((Join-Path $rec 'old.txt'), 'HALF-NEW', [Text.Encoding]::UTF8)
@@ -144,7 +222,6 @@ try {
   Copy-Item -LiteralPath (Join-Path $service 'setup.exe') -Destination (Join-Path $bak '__setup.exe') -Force
   New-Item -ItemType Directory -Force -Path $service | Out-Null
   [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($rec, $bak, $crashStage), (New-Object Text.UTF8Encoding($false)))
-  # 用一个无效的 --repair-ui 目标触发安装器启动流程（会先执行崩溃恢复，但不会真正安装）
   $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'no_such_app'))
   Check '无效修复入口返回参数错误（退出码 2）' ($code -eq 2) "exit=$code"
   Check '崩溃恢复还原因安装被替换的文件' ([IO.File]::ReadAllText((Join-Path $rec 'old.txt')) -eq 'ORIGINAL-OLD')
@@ -153,35 +230,50 @@ try {
   Check '崩溃恢复完成后删除恢复日志' (-not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
   Check '崩溃恢复不影响正常安装的程序与清单' ((Test-Path -LiteralPath $appExe1) -and (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')))
 
-  # ---------- 5. 卸载：只删除清单内未改动文件，保留用户文件，自清理助手与快捷方式 ----------
+  # ---------- 5. 卸载：只删清单内未改动文件，恢复用户快捷方式，自清理助手/日志 ----------
   $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app1)
   Check '静默卸载返回 0' ($code -eq 0) "exit=$code"
   Check '卸载移除程序与清单' (-not (Test-Path -LiteralPath $appExe1) -and -not (Test-Path -LiteralPath (Join-Path $app1 '.tiangong-manifest.tsv')))
   Check '卸载保留用户自定义脚本' (Test-Path -LiteralPath $custom)
-  Check '卸载移除沙盒快捷方式' (-not (Test-Path -LiteralPath $deskLnk) -and -not (Test-Path -LiteralPath $menuLnk))
+  Check '卸载移除沙盒开始菜单快捷方式并恢复用户原桌面快捷方式' ((-not (Test-Path -LiteralPath $menuLnk)) -and (Test-Path -LiteralPath $deskLnk) -and ((Get-FileHash -LiteralPath $deskLnk -Algorithm SHA256).Hash -eq $originalUserLnkHash))
   Check '卸载移除注册表卸载项' (-not (Test-Path -LiteralPath "$testReg\Uninstall"))
-  Start-Sleep -Seconds 4
-  $helperLeft = (Test-Path -LiteralPath (Join-Path $service 'uninstall.exe')) -or (Test-Path -LiteralPath (Join-Path $service 'setup.exe'))
-  Check '卸载后延迟自清理卸载助手与修复入口' (-not $helperLeft)
+  Start-Sleep -Seconds 6
+  $serviceLeft = Test-Path -LiteralPath $service
+  $logsLeft = Test-Path -LiteralPath (Join-Path $sandbox 'logs')
+  $appLogLeft = Test-Path -LiteralPath $appLog
+  Check '卸载后延迟自清理服务目录（助手、修复入口、日志）' ((-not $serviceLeft) -and (-not $logsLeft) -and (-not $appLogLeft)) "service=$serviceLeft logs=$logsLeft appLog=$appLogLeft"
 
-  # ---------- 6. 全用户安装：非管理员应被明确拒绝且不落盘 ----------
-  $isAdmin = $false
-  try {
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $isAdmin = (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-  } catch { }
-  if (-not $isAdmin) {
-    $au = Join-Path $work 'allusers_app'
+  # ---------- 6. 全用户安装/卸载正向流程（管理员；沙盒 HKLM 测试键） ----------
+  if ($isAdmin) {
+    $au = Join-Path $work '全用户 100% & 应用'
     $code = Invoke-Exe $Setup @('--silent-install', $au, '--no-desktop', '--all-users')
-    Check '非管理员使用 --all-users 被拒绝（非 0 退出）' ($code -ne 0) "exit=$code"
-    Check '被拒绝的全用户安装不创建安装目录' (-not (Test-Path -LiteralPath $au))
+    Check '管理员全用户静默安装返回 0' ($code -eq 0) "exit=$code"
+    $regAll = Get-ItemProperty -LiteralPath "$testRegHklm\Uninstall" -ErrorAction SilentlyContinue
+    Check '全用户安装写入 HKLM 卸载项与程序文件' ($regAll -and $regAll.DisplayVersion -eq $ver -and (Test-Path -LiteralPath (Join-Path $au '天工工作台.exe')) -and (Test-Path -LiteralPath (Join-Path $service 'uninstall.exe'))) "ver=$($regAll.DisplayVersion)"
+    $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $au)
+    Check '全用户静默卸载返回 0' ($code -eq 0) "exit=$code"
+    Check '全用户卸载清理 HKLM 项与程序文件' ((-not (Test-Path -LiteralPath "$testRegHklm\Uninstall")) -and (-not (Test-Path -LiteralPath (Join-Path $au '天工工作台.exe'))))
+    Start-Sleep -Seconds 6
+    Check '全用户卸载后服务目录已清理' (-not (Test-Path -LiteralPath $service))
   } else {
-    Write-Host '[SKIP] 当前进程为管理员，跳过非管理员拒绝用例'
+    Write-Host '[SKIP] 当前进程非管理员，跳过全用户正向用例'
   }
+
+  # ---------- 7. 非管理员执行 --all-users 应被拒绝且不落盘 ----------
+  # 在管理员环境通过 DEV_TOOLS 专用开关模拟非管理员，保证 CI 不再跳过该用例；生产构建不包含该开关。
+  $na = Join-Path $work 'nonadmin_app'
+  $env:TIANGONG_TEST_FORCE_NONADMIN = '1'
+  try { $code = Invoke-Exe $Setup @('--silent-install', $na, '--no-desktop', '--all-users') }
+  finally { Remove-Item Env:TIANGONG_TEST_FORCE_NONADMIN -ErrorAction SilentlyContinue }
+  Check '非管理员使用 --all-users 被拒绝（非 0 退出）' ($code -ne 0) "exit=$code"
+  Check '被拒绝的全用户安装不创建安装目录' (-not (Test-Path -LiteralPath $na))
 }
 finally {
   Remove-Item Env:TIANGONG_TEST_ROOT -ErrorAction SilentlyContinue
+  Remove-Item Env:TIANGONG_TEST_FAULT -ErrorAction SilentlyContinue
+  Remove-Item Env:TIANGONG_TEST_FORCE_NONADMIN -ErrorAction SilentlyContinue
   try { if (Test-Path -LiteralPath $testReg) { Remove-Item -LiteralPath $testReg -Recurse -Force } } catch { }
+  try { if (Test-Path -LiteralPath $testRegHklm) { Remove-Item -LiteralPath $testRegHklm -Recurse -Force } } catch { }
   if ($script:failCount -gt 0 -or $KeepWork) {
     Write-Host ("工作目录保留: {0}" -f $work)
   } else {

@@ -38,6 +38,7 @@ namespace QmModern {
     HudWindow _hud;
     IntPtr _hwnd;
     bool _hkF8 = true, _hkF9 = true;
+    string _lastHotkeyWarning = "";
     Button _themeBtn, _maxBtn;
     public string SelectedTool = "clicker";
 
@@ -407,6 +408,32 @@ namespace QmModern {
       StartTool(toolId);
     }
 
+    /// <summary>检测脚本中可能影响系统的指令；返回风险说明，无风险返回 null。注释行不参与判断。</summary>
+    public static string DescribeScriptRisks(string code) {
+      bool runApp = false, shellObj = false;
+      if (!string.IsNullOrEmpty(code)) {
+        foreach (string raw in code.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')) {
+          string line = raw.Trim();
+          if (line.Length == 0 || line.StartsWith("'")) continue;
+          if (line.StartsWith("REM ", StringComparison.OrdinalIgnoreCase) || line.Equals("REM", StringComparison.OrdinalIgnoreCase)) continue;
+          bool inStr = false;
+          for (int i = 0; i < line.Length; i++) {
+            char ch = line[i];
+            if (ch == '"') { if (inStr && i + 1 < line.Length && line[i + 1] == '"') { i++; continue; } inStr = !inStr; }
+            else if (ch == '\'' && !inStr) { line = line.Substring(0, i).Trim(); break; }
+          }
+          if (line.Length == 0) continue;
+          if (!runApp && System.Text.RegularExpressions.Regex.IsMatch(line, @"\bRunApp\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) runApp = true;
+          if (!shellObj && System.Text.RegularExpressions.Regex.IsMatch(line, @"\bCreateObject\b|\bWScript\.Shell\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) shellObj = true;
+        }
+      }
+      if (!runApp && !shellObj) return null;
+      string risks = "";
+      if (runApp) risks += "· RunApp：启动外部程序\n";
+      if (shellObj) risks += "· CreateObject / WScript.Shell：可执行系统命令或修改注册表\n";
+      return risks.TrimEnd('\n');
+    }
+
     /// <summary>用内置 Q 解释器运行脚本文件（脚本库「运行」按钮 / 启用启动热键触发）。</summary>
     public void RunScriptFile(string path) {
       try {
@@ -414,6 +441,10 @@ namespace QmModern {
         QScriptDoc doc = QScriptDoc.Load(path);
         string name = Path.GetFileNameWithoutExtension(path);
         string code = string.Join("\n", doc.CodeLines.ToArray());
+        string risks = DescribeScriptRisks(code);
+        if (risks != null) {
+          if (!QDialogs.Ask("运行脚本前确认", "脚本「" + name + "」包含可能影响系统的指令：\n\n" + risks + "\n\n只有在你信任脚本来源并理解其内容时才继续运行。", "仍要运行", "取消")) return;
+        }
         string stopKey = QScriptDoc.VkToName(doc.StopHotkey);
         Engine.StartScript(name, code, doc.RepeatType, doc.RepeatNumber, ScriptDir, stopKey);
       } catch (Exception ex) {
@@ -498,6 +529,7 @@ namespace QmModern {
       _scriptHotkeyPaths.Clear();
       _scriptHotkeyIds.Clear();
       _nextScriptHk = 100;
+      List<string> failures = new List<string>();
       try {
         if (!Directory.Exists(ScriptDir)) return;
         foreach (string f in Directory.GetFiles(ScriptDir, "*.Q")) {
@@ -506,15 +538,26 @@ namespace QmModern {
           if (!doc.Enabled) continue;
           int vk = doc.BeginHotkey;
           if (vk < 112 || vk > 123) continue;      // 仅 F1–F12 可注册为全局启动键
-          if (vk == 0x77 || vk == 0x78) continue;  // 与 F8/F9 冲突
+          if (vk == 0x77 || vk == 0x78) { failures.Add("F" + (vk - 111) + " 与全局 F8/F9 冲突，脚本「" + Path.GetFileNameWithoutExtension(f) + "」未注册。"); continue; }
           int id = _nextScriptHk++;
           if (Native.RegisterHotKey(_hwnd, id, 0x4000, (uint)vk)) {
             _scriptHotkeyPaths[id] = f;
             _scriptHotkeyIds[f] = id;
             Program.Log("ScriptHotkey F" + (vk - 111) + " -> " + Path.GetFileName(f));
+          } else {
+            failures.Add("F" + (vk - 111) + " 注册失败（与其他脚本或系统热键冲突）：「" + Path.GetFileNameWithoutExtension(f) + "」。");
           }
         }
       } catch { }
+      if (failures.Count > 0) {
+        string warning = string.Join("\n", failures.ToArray());
+        if (warning != _lastHotkeyWarning) {
+          _lastHotkeyWarning = warning;
+          ShowNotice("热键冲突", warning, Theme.Warn.Color, 7);
+        }
+      } else {
+        _lastHotkeyWarning = "";
+      }
     }
 
     public void SetTheme(bool dark) { Config.ThemeName = dark ? "dark" : "light"; ApplyAppearance(true); }
@@ -639,6 +682,8 @@ namespace QmModern {
     void OnLoaded(object sender, RoutedEventArgs e) {
       Program.Log("TianGongWorkbench loaded hkF8=" + _hkF8 + " hkF9=" + _hkF9 + " size=" + ActualWidth + "x" + ActualHeight + " at " + Left + "," + Top);
       ShowPage("tools", false);
+      if (!string.IsNullOrEmpty(Config.LoadWarning)) ShowNotice("配置提示", Config.LoadWarning, Theme.Warn.Color, 6);
+      if (!_hkF8 || !_hkF9) ShowNotice("热键被占用", "F8（启动/停止工具）或 F9（全部停止）已被其他程序占用，可先在占用程序里释放热键后重启工作台。", Theme.Warn.Color, 7);
       _hud = new HudWindow();
       _hud.Owner = this;
       _hud.Show();
@@ -657,16 +702,19 @@ namespace QmModern {
         if (Engine.ActiveId == "qscript") _editor.SyncEngine();
       };
       _poll.Start();
-      // 启动时后台检查一次新版本；失败静默，不阻塞使用
-      UpdateChecker.CheckAsync(delegate(UpdateInfo info) {
-        if (info == null || !string.IsNullOrEmpty(info.Error) || !info.IsNewer) return;
-        try {
-          Dispatcher.BeginInvoke(new Action(delegate {
-            if (_settings != null) _settings.ApplyUpdateInfo(info);
-            ShowNotice("发现新版本 " + info.Tag, "当前 v" + info.CurrentVersion + "，可在「设置 → 版本更新」中打开发布页下载。", Theme.Accent.Color, 8);
-          }));
-        } catch { }
-      });
+      // 启动时后台检查一次新版本（可关闭，且 24 小时内最多请求一次，失败静默不阻塞使用）
+      if (Config.UpdateCheckOnStartup && UpdateChecker.ShouldAutoCheck()) {
+        UpdateChecker.CheckAsync(delegate(UpdateInfo info) {
+          UpdateChecker.MarkAutoCheck();
+          if (info == null || !string.IsNullOrEmpty(info.Error) || !info.IsNewer) return;
+          try {
+            Dispatcher.BeginInvoke(new Action(delegate {
+              if (_settings != null) _settings.ApplyUpdateInfo(info);
+              ShowNotice("发现新版本 " + info.Tag, "当前 v" + info.CurrentVersion + "，可在「设置 → 版本更新」中打开发布页下载。", Theme.Accent.Color, 8);
+            }));
+          } catch { }
+        });
+      }
     }
 
     /// <summary>离屏截图模式：切主题 / 切页面并同步状态（不写配置）。</summary>

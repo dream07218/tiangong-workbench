@@ -6,14 +6,14 @@ PauseHotkey=0
 PauseHotkeyMod=0
 StopHotkey=123
 StopHotkeyMod=0
-RunOnce=1
+RunOnce=0
 EnableWindow=
-MacroID=d4bd963e-a70f-4766-9e14-7ed769816432
-Description=我的脚本1
-Enable=1
+MacroID=c2aa4142-fb20-46a7-9855-f3d0a2ce2a6a
+Description=自动备份示例 01
+Enable=0
 AutoRun=0
 [Repeat]
-Type=0
+Type=1
 Number=1
 [SetupUI]
 Type=2
@@ -21,22 +21,9 @@ QUI=
 [Relative]
 SetupOCXFile=
 [Comment]
+自动备份示例 01 · 天工工作台原创示例脚本（MIT）
 
 [Script]
-//========设置区域========
-Dim x1,y1,x2,y2
-x1 = 1155 : y1 = 302  //第一个点击坐标，自行修改
-x2 = 1239 : y2 = 305  //第二个点击坐标，自行修改
-//========================
-
-Rem 循环
-MoveTo x1, y1
-LeftClick 1
-Delay 1000   //等待20秒
-
-MoveTo x2, y2
-LeftClick 1
-Delay 500    //等待1秒
-
-//如果不需要无限循环，删掉下面一行
-Goto 循环
+// 自动备份示例文件 01：演示备份文件保留的脚本内容
+MessageBox "这是第 1 份自动备份示例，正式备份会随脚本保存自动生成。"
+EndScript

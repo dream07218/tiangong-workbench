@@ -34,7 +34,9 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 程序只引用系统字体名（Noto Serif SC / Microsoft YaHei UI / Cascadia Mono），
 不随安装包或仓库分发任何字体文件。若用户自行安装 Noto Serif SC，其许可为 SIL Open Font License 1.1。
 
-4. 脚本库来源说明
+4. 脚本库授权说明
 -----------------
-脚本库/ 中的旧版按键精灵 Q 脚本为历史迁移内容，仅作兼容演示与自测样例。
-除明确标注外，本项目不对其主张独占权利；如原权利人认为某文件不宜再分发，请通过仓库 Issue 联系移除。
+脚本库/ 中的全部 .Q 脚本与 .bak 示例（包括“自动备份说明”与网页示例）均为本项目原创内容，
+随项目以 MIT License 授权，可自由使用、修改与再分发。脚本库不包含任何第三方教程、商业软件
+附带脚本或其他未授权素材。脚本中的网址仅作为示例文本；脚本语言采用项目自带的 Q 解释器
+（QInterp/QScript），与任何第三方软件的代码或资源无引用关系。

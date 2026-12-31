@@ -159,20 +159,20 @@ namespace QmModern {
       {
         MockScriptHost h = new MockScriptHost();
         h.WaitKeyVk = 89;
-        string st = RunMock(Path.Combine(_dir, "按键精灵自我介绍.Q"), h, 8000, 1);
+        string st = RunMock(Path.Combine(_dir, "工作台自我介绍.Q"), h, 8000, 1);
         bool ok = (st == "LIMIT" || st == "OK") && HasAct(h, "Run:notepad") && HasAct(h, "Say:") && HasAct(h, "KeyDown:18") &&
           HasAct(h, "KeyUp:18") && CountAct(h, "WaitKey") >= 2 && HasAct(h, "MoveTo:") && h.Acts.Count > 150;
-        Check("执行 按键精灵自我介绍（Sub/Call/WaitKey/While/画圆）", ok,
+        Check("执行 工作台自我介绍（Sub/Call/WaitKey/画圆）", ok,
           st + " :: acts=" + h.Acts.Count + " :: head=" + JoinActs(h, 8));
       }
       {
         MockScriptHost h = new MockScriptHost();
-        string st = RunMock(Path.Combine(_dir, "按键精灵脚本界面演示.Q"), h, 100, 1);
-        Check("执行 按键精灵脚本界面演示（MessageBox 后 EndScript）", st == "OK" && h.Acts.Count == 1 && h.Acts[0].StartsWith("MessageBox:"),
+        string st = RunMock(Path.Combine(_dir, "脚本界面演示.Q"), h, 100, 1);
+        Check("执行 脚本界面演示（MessageBox 后 EndScript）", st == "OK" && h.Acts.Count == 1 && h.Acts[0].StartsWith("MessageBox:"),
           st + " :: " + JoinActs(h, 3));
       }
       {
-        string web = Path.Combine(_dir, "网页", "WQM-一键百度搜索按键精灵.Q");
+        string web = Path.Combine(_dir, "网页", "WQM-一键百度搜索.Q");
         if (File.Exists(web)) {
           MockScriptHost h = new MockScriptHost();
           string st = RunMock(web, h, 100, 1);
@@ -373,12 +373,66 @@ namespace QmModern {
 
       // 7. 版本更新解析与比较（离线测试，不访问网络）
       try {
-        string json = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://example.com/release\",\"body\":\"notes\"}";
+        string validUrl = "https://github.com/dream07218/tiangong-workbench/releases/tag/v9.9.9";
+        string json = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"" + validUrl + "\",\"body\":\"notes\"}";
         UpdateInfo newer = UpdateChecker.ParseRelease(json, "4.1.0");
         UpdateInfo same = UpdateChecker.ParseRelease(json, "9.9.9");
         UpdateInfo bad = UpdateChecker.ParseRelease("not json", "4.1.0");
-        Check("更新检查：解析 Release 并比较版本号", newer.Error.Length == 0 && newer.IsNewer && newer.Tag == "v9.9.9" && newer.HtmlUrl == "https://example.com/release" && !same.IsNewer && bad.Error.Length > 0, "newer=" + newer.IsNewer + " same=" + same.IsNewer);
+        string evilJson = "{\"tag_name\":\"v9.9.9\",\"html_url\":\"https://evil.example/release\",\"body\":\"notes\"}";
+        UpdateInfo evil = UpdateChecker.ParseRelease(evilJson, "4.1.0");
+        Check("更新检查：解析 Release、版本比较与链接白名单",
+          newer.Error.Length == 0 && newer.IsNewer && newer.Tag == "v9.9.9" && newer.HtmlUrl == validUrl && !same.IsNewer && bad.Error.Length > 0
+          && evil.HtmlUrl == UpdateChecker.ReleasesUrl && !UpdateChecker.IsAllowedReleaseUrl("javascript:alert(1)"),
+          "newer=" + newer.IsNewer + " same=" + same.IsNewer + " evilUrl=" + evil.HtmlUrl);
       } catch (Exception ex) { Check("更新检查：解析 Release 并比较版本号", false, ex.ToString()); }
+      // 7b. 配置容错：非法值钳制、损坏回退 .bak、原子保存生成备份
+      try {
+        string oldOverride = Config.OverridePath; bool oldSL = Config.SuppressLoad, oldSS = Config.SuppressSave;
+        string cfgTmp = Path.Combine(Path.GetTempPath(), "qm_selftest_cfg_atomic_" + Guid.NewGuid().ToString("N") + ".ini");
+        try {
+          Config.OverridePath = cfgTmp; Config.SuppressLoad = false; Config.SuppressSave = false;
+          Config.ResetAllForShot(); Config.Save(); Config.Save();
+          bool bakOk = File.Exists(cfgTmp + ".bak");
+          File.WriteAllLines(cfgTmp, new string[] {
+            "ui_version=4", "theme=dark", "side_width=9999", "clicker_btn=9", "clicker_ms=-5",
+            "pager_sec=0", "repeat_ms=999999", "pomo_work=9999", "pomo_break=0", "jiggle_sec=1",
+            "selected=not_a_tool", "update_check_on_startup=0"
+          });
+          Config.ResetAllForShot(); Config.Load();
+          bool clampOk = Config.SideWidth == 280 && Config.ClickerBtn == 1 && Config.ClickerMs == 5 && Config.PagerSec == 1
+            && Config.RepeatMs == 60000 && Config.PomoWork == 180 && Config.PomoBreak == 1 && Config.JiggleSec == 10
+            && Config.Selected == "clicker" && !Config.UpdateCheckOnStartup;
+          // 将钳制后的合法配置写盘两次，使 .bak 也持有合法的 ClickerMs=5
+          Config.Save(); Config.Save();
+          // 破坏主配置，保留正常 .bak，验证能回退恢复并给出提示
+          Config.ResetAllForShot(); Config.ClickerMs = 123; Config.Save();
+          File.WriteAllBytes(cfgTmp, new byte[] { 0x00, 0x01, 0xFF });
+          Config.ResetAllForShot(); Config.Load();
+          bool recoverOk = Config.LoadWarning.Length > 0 && Config.ClickerMs == 5;
+          Check("配置：钳制非法值 / 原子保存备份 / 损坏回退", bakOk && clampOk && recoverOk,
+            "bak=" + bakOk + " clamp=" + clampOk + " recover=" + recoverOk + " warn=" + Config.LoadWarning);
+        } finally {
+          try { File.Delete(cfgTmp); File.Delete(cfgTmp + ".bak"); File.Delete(cfgTmp + ".tmp"); } catch { }
+          Config.OverridePath = oldOverride; Config.SuppressLoad = oldSL; Config.SuppressSave = oldSS;
+          Config.LoadWarning = ""; Config.ResetAllForShot();
+        }
+      } catch (Exception ex) { Check("配置：钳制非法值 / 原子保存备份 / 损坏回退", false, ex.ToString()); }
+      // 7c. 空脚本无限循环也必须能被 F9/StopAll 停止，不能空转占满 CPU
+      try {
+        Engine.StartScript("__selftest_empty_loop__", "", 1, 1, _dir, "");
+        Thread.Sleep(120);
+        Engine.StopAll();
+        bool stopped = Engine.ActiveId == null && Engine.LastScriptResult == "已手动停止";
+        Check("引擎：空脚本无限循环可被手动停止", stopped, "active=" + Engine.ActiveId + " result=" + Engine.LastScriptResult);
+      } catch (Exception ex) { Check("引擎：空脚本无限循环可被手动停止", false, ex.ToString()); }
+      // 7d. 高风险脚本必须在运行前给出风险说明（注释中的指令不算）
+      try {
+        bool safeOk = MainWindow.DescribeScriptRisks("TracePrint \"hello\"\n' RunApp \"cmd\"\nRem CreateObject") == null;
+        string r1 = MainWindow.DescribeScriptRisks("RunApp \"notepad.exe\"");
+        string r2 = MainWindow.DescribeScriptRisks("Set sh = CreateObject(\"WScript.Shell\")");
+        bool riskOk = r1 != null && r1.Contains("RunApp") && r2 != null && r2.Contains("注册表");
+        Check("脚本风险提示：RunApp/CreateObject 运行前确认，注释不误报", safeOk && riskOk, "safe=" + safeOk + " r1=" + (r1 ?? "null") + " r2=" + (r2 ?? "null"));
+      } catch (Exception ex) { Check("脚本风险提示：RunApp/CreateObject 运行前确认，注释不误报", false, ex.ToString()); }
 
       _r.AppendLine(new string('-', 60));
       _r.AppendLine("合计: PASS " + _pass + " / FAIL " + _fail);
