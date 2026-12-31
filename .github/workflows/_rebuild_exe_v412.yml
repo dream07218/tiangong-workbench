@@ -21,17 +21,23 @@ jobs:
           persist-credentials: false
       - name: Build main app deterministically
         shell: pwsh
-        run: ./源码/现代界面/build-app.ps1
-      - name: Commit rebuilt exe
+        run: |
+          ./源码/现代界面/build-app.ps1
+          $h = (Get-FileHash -LiteralPath '天工工作台.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "built_exe_sha256=$h"
+          Write-Host "size=$((Get-Item -LiteralPath '天工工作台.exe').Length)"
+          Write-Host "api_sha=$(((Invoke-RestMethod -Uri ('https://api.github.com/repos/${{ github.repository }}/contents/' + [uri]::EscapeDataString('天工工作台.exe') + '?ref=main')).sha))"
+      - name: Commit rebuilt exe via Contents API
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- '天工工作台.exe'
-          git diff --cached --quiet
-          if ($LASTEXITCODE -eq 0) { Write-Host 'exe unchanged'; exit 0 }
-          git commit -m 'chore: 更新 v4.1.2 主程序二进制（确定性构建）'
-          git push https://x-access-token:$env:GH_TOKEN@github.com/${{ github.repository }}.git HEAD:main
+          $repo = '${{ github.repository }}'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
+          $path = [uri]::EscapeDataString('天工工作台.exe')
+          $info = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$path?ref=main"
+          $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PWD '天工工作台.exe')))
+          $body = @{ message = 'chore: 更新 v4.1.2 主程序二进制（确定性构建）'; content = $b64; sha = $info.sha; branch = 'main' } | ConvertTo-Json -Compress
+          $res = Invoke-RestMethod -Method Put -Headers $headers -Uri "https://api.github.com/repos/$repo/contents/$path" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -ContentType 'application/json; charset=utf-8'
+          Write-Host ('committed=' + $res.commit.sha)
