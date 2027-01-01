@@ -353,6 +353,39 @@ namespace QmModern {
       SaveSeedMap(dst, map);
     }
 
+    // 播种文件原子写入：先写同目录唯一临时文件并 Flush(true)，再原子替换目标，避免断电留下半截脚本被误判为用户文件。
+    internal static void CopySeedFileAtomic(string src, string dst)
+    {
+      string dir = Path.GetDirectoryName(dst);
+      if (string.IsNullOrEmpty(dir)) dir = ".";
+      Directory.CreateDirectory(dir);
+      string tmp = Path.Combine(dir, ".tg-seed-" + Guid.NewGuid().ToString("N") + ".tmp");
+      try
+      {
+        using (FileStream input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (FileStream output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+          input.CopyTo(output, 81920);
+          output.Flush(true);
+        }
+        if (Directory.Exists(dst)) throw new IOException("目标路径是目录：" + dst);
+        if (File.Exists(dst))
+        {
+          try { File.SetAttributes(dst, FileAttributes.Normal); } catch { }
+          File.Replace(tmp, dst, null);
+        }
+        else
+        {
+          File.Move(tmp, dst);
+        }
+      }
+      catch
+      {
+        try { if (File.Exists(tmp)) { File.SetAttributes(tmp, FileAttributes.Normal); File.Delete(tmp); } } catch { }
+        throw;
+      }
+    }
+
     /// <summary>
     /// 全用户/回退脚本库播种内置脚本：
     /// 目标不存在→复制并记录 SHA256；目标与模板一致→刷新记录；
@@ -380,15 +413,14 @@ namespace QmModern {
             bool legacySeeded = !seeded && legacyHashes != null && legacyHashes.TryGetValue(rel, out legacySet)
               && legacySet != null && legacySet.Contains(dstHash);
             if (seeded || legacySeeded) {
-              File.SetAttributes(target, FileAttributes.Normal);
-              File.Copy(file, target, true);
+              CopySeedFileAtomic(file, target);
               seedMap[rel] = srcHash;
               Program.Log((legacySeeded ? "SeedScripts 认领旧版内置脚本并更新: " : "SeedScripts 更新内置脚本: ") + rel);
             } else {
               seedMap.Remove(rel); // 用户修改过的脚本保留，并取消播种跟踪
             }
           } else {
-            File.Copy(file, target);
+            CopySeedFileAtomic(file, target);
             seedMap[rel] = srcHash;
           }
         } catch (Exception ex) { Program.Log("SeedScripts skip " + name + ": " + ex.Message); }

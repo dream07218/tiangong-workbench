@@ -3,6 +3,7 @@
   [string]$OutDir = '',
   [string]$CscPath = '',
   [string]$SourceZip = '',
+  [string]$RefSourceZip = '',
   [string]$Python = 'python',
   [switch]$AppOnly,
   [switch]$KeepWork,
@@ -14,7 +15,8 @@
 )
 
 # 天工工作台 可复现构建脚本
-# - 使用固定版本 Roslyn (fetch-roslyn.ps1) + /deterministic+ + /pathmap，相同源码得到相同二进制
+# - 使用固定版本 Roslyn (fetch-roslyn.ps1) + /deterministic+ + /pathmap
+# - 使用固定版本 .NET Framework 4.8 参考程序集 (fetch-net48-ref.ps1) + /noconfig + /nostdlib+，不依赖本机 GAC/csc.rsp
 # - 载荷使用确定的 ZIP（固定时间戳/属性/不压缩），脚本统一转为 GBK + CRLF
 # - 仅在配置了代码签名证书指纹（TG_CERT_THUMBPRINT 或 -CertThumbprint）时才调用 signtool 签名
 $ErrorActionPreference = 'Stop'
@@ -32,11 +34,6 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $src = Join-Path $root '源码\现代界面'
 $icon = Join-Path $src 'app.ico'
-$fw = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319'
-if (-not (Test-Path -LiteralPath (Join-Path $fw 'System.Windows.Forms.dll'))) {
-  $fw = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319'
-}
-$wpf = Join-Path $fw 'WPF'
 
 function Resolve-Csc {
   param([string]$explicit, [string]$zip)
@@ -51,8 +48,33 @@ function Resolve-Csc {
   return $path
 }
 
+function Resolve-Net48Refs {
+  param([string]$zip)
+  $fetch = Join-Path $PSScriptRoot 'fetch-net48-ref.ps1'
+  $found = @(& $fetch -SourceZip $zip)
+  $path = ($found | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+  if (-not $path -or -not (Test-Path -LiteralPath (Join-Path $path 'mscorlib.dll'))) { throw '未能获取 .NET Framework 4.8 参考程序集（fetch-net48-ref.ps1 未返回有效目录）。' }
+  return $path
+}
+
 $csc = Resolve-Csc -explicit $CscPath -zip $SourceZip
+$refDir = Resolve-Net48Refs -zip $RefSourceZip
+$refNames = @(
+  'mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+  'System.Web.Extensions.dll', 'System.Management.dll', 'System.IO.Compression.dll',
+  'System.IO.Compression.FileSystem.dll', 'WindowsBase.dll', 'PresentationCore.dll',
+  'PresentationFramework.dll', 'System.Xaml.dll', 'System.Configuration.dll', 'Microsoft.CSharp.dll',
+  'UIAutomationProvider.dll', 'UIAutomationTypes.dll', 'System.Xml.dll', 'System.Xml.Linq.dll',
+  'System.Web.dll', 'System.Runtime.Serialization.dll'
+)
+$refArgs = @('/noconfig', '/nostdlib+')
+foreach ($n in $refNames) {
+  $rp = Join-Path $refDir $n
+  if (-not (Test-Path -LiteralPath $rp)) { throw "参考程序集缺少 $n：$rp" }
+  $refArgs += ('/r:{0}' -f $rp)
+}
 Write-Host "版本: $Version | 编译器: $csc"
+Write-Host "参考程序集: $refDir"
 
 $work = Join-Path $OutDir ('_work_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -69,17 +91,10 @@ try {
   # 1. 主程序（asInvoker + 版本资源 + 确定性编译 + 路径映射）
   $cs = Get-ChildItem -LiteralPath $src -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName }
   if (-not $cs -or $cs.Count -eq 0) { throw "未找到主程序源码：$src" }
-  $appArgs = @(
+  $appArgs = $refArgs + @(
     '/nologo', '/deterministic+', '/debug-', '/optimize+', '/codepage:65001',
     '/target:winexe', '/platform:anycpu', ('/pathmap:{0}=/_/repo' -f $root),
     ('/win32icon:{0}' -f $icon), ('/win32manifest:{0}' -f (Join-Path $src 'app_modern.manifest')),
-    ('/r:{0}' -f (Join-Path $wpf 'PresentationCore.dll')),
-    ('/r:{0}' -f (Join-Path $wpf 'PresentationFramework.dll')),
-    ('/r:{0}' -f (Join-Path $wpf 'WindowsBase.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Xaml.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Web.Extensions.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Windows.Forms.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Drawing.dll')),
     ('/out:{0}' -f $mainOut)
   ) + $cs
   Invoke-Csc -CompilerArgs $appArgs -Label '主程序'
@@ -133,21 +148,11 @@ try {
   Write-Host ("载荷 ZIP 大小: {0} 字节" -f (Get-Item -LiteralPath $payload).Length)
 
   # 3. 卸载助手与安装程序（同样使用确定性编译）
-  $refs = @(
-    ('/r:{0}' -f (Join-Path $fw 'System.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Core.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Drawing.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Windows.Forms.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Web.Extensions.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.Management.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.IO.Compression.dll')),
-    ('/r:{0}' -f (Join-Path $fw 'System.IO.Compression.FileSystem.dll'))
-  )
-  $common = @(
+  $common = $refArgs + @(
     '/nologo', '/deterministic+', '/debug-', '/optimize+', '/codepage:65001',
     '/target:winexe', '/platform:anycpu', ('/pathmap:{0}=/_/repo' -f $root),
     ('/win32icon:{0}' -f $icon), ('/win32manifest:{0}' -f (Join-Path $PSScriptRoot 'setup.manifest'))
-  ) + $refs
+  )
   if ($DevTools) {
     Write-Host 'DEV_TOOLS 测试构建：包含 TIANGONG_TEST_ROOT 沙盒、--ui-smoke、--screenshot 等测试入口；不要作为正式安装包发布。'
   }

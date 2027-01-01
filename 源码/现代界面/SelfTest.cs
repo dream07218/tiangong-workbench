@@ -751,14 +751,20 @@ namespace QmModern {
           "a = 99\n" +
           "REM Hit\n" +
           "TracePrint a\n" +
+          "If True Then If False Then a = 101 Else a = 102 Else a = 103\n" +
+          "TracePrint a\n" +
+          "If False Then If True Then a = 201 Else a = 202 Else a = 203\n" +
+          "TracePrint a\n" +
+          "If False Then If True Then a = 301 Else a = 302\n" +
+          "TracePrint a\n" +
           "If False Then GoTo Hit\n" +
           "If True Then EndScript\n" +
           "TracePrint 999\n" +
           "Sub Bump()\n  g = g + 1\nEnd Sub";
         string ist = RunCode(inlineCode, ih, 500, 1);
-        string iexp = "Trace:0 ; Trace:34 ; Trace:6 ; Trace:89 ; Trace:2 ; Trace:1 ; Trace:11 ; Trace:11";
-        bool iok = ist == "OK" && JoinActs(ih, 10) == iexp;
-        Check("单行 If：冒号归属/Else/嵌套/Call/Set/Goto/EndScript 解析与执行", iok, ist + " :: " + JoinActs(ih, 10));
+        string iexp = "Trace:0 ; Trace:34 ; Trace:6 ; Trace:89 ; Trace:2 ; Trace:1 ; Trace:11 ; Trace:11 ; Trace:102 ; Trace:203 ; Trace:203";
+        bool iok = ist == "OK" && JoinActs(ih, 20) == iexp;
+        Check("单行 If：冒号归属/Else/嵌套（含外层 Else）/Call/Set/Goto/EndScript 解析与执行", iok, ist + " :: " + JoinActs(ih, 20));
 
         MockScriptHost dh = new MockScriptHost();
         string dimCode = "x = 10\nCall S(False)\nTracePrint x\nCall S(True)\nTracePrint x\nSub S(flag)\n  If flag Then Dim x\n  x = 5\nEnd Sub";
@@ -1138,8 +1144,11 @@ namespace QmModern {
         int releasedCount = Native.ReleaseRemaining(pair, 1, delegate(INPUT ev) { released = ev; });
         bool partialOk = releasedCount == 1 && released.type == 1 && (released.U.ki.dwFlags & 2u) != 0
           && Native.ReleaseRemaining(pair, 0, delegate(INPUT ev) { }) == 0
-          && Native.ReleaseRemaining(pair, 2, delegate(INPUT ev) { }) == 0;
-        Check("MouseWheel 命令：正负滚动量/重复次数执行，0 滚动量报错，SendInput 部分注入补发抬起事件", ok && zeroErr && partialOk,
+          && Native.ReleaseRemaining(pair, 2, delegate(INPUT ev) { }) == 0
+          && Native.IsExtendedKey(0xA3) && Native.IsExtendedKey(0xA5) && Native.IsExtendedKey(0x90)
+          && Native.IsExtendedKey(0x6F) && Native.IsExtendedKey(0x5B) && Native.IsExtendedKey(0x5C)
+          && !Native.IsExtendedKey(0x41);
+        Check("MouseWheel 命令：正负滚动量/重复次数执行，0 滚动量报错，SendInput 部分注入补发抬起事件与扩展键判定", ok && zeroErr && partialOk,
           "rc=" + rc + " acts=" + acts + " zero=" + rc0 + " partial=" + partialOk);
       } catch (Exception ex) { Check("MouseWheel 命令", false, ex.ToString()); }
 
@@ -1327,9 +1336,21 @@ namespace QmModern {
           && lmap.IndexOf("old1.Q\t", StringComparison.Ordinal) >= 0
           && lmap.IndexOf("old2.Q\t", StringComparison.Ordinal) < 0
           && !File.Exists(Path.Combine(ldst, ".tg-legacy-hashes.tsv"));
-        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制、旧版哈希认领未改旧副本（单脚本多历史哈希）",
-          first && second && third && legacyOk,
-          "first=" + first + " second=" + second + " third=" + third + " legacy=" + legacyOk);
+        // 原子播种替换：覆盖成功且不留下临时文件；目标为目录时失败并清理临时文件、保留目录
+        string asrc = Path.Combine(sroot, "atomic_src.Q");
+        string adst = Path.Combine(sroot, "atomic_dst.Q");
+        File.WriteAllText(asrc, "new-content", new UTF8Encoding(false));
+        File.WriteAllText(adst, "old-content", new UTF8Encoding(false));
+        MainWindow.CopySeedFileAtomic(asrc, adst);
+        string adir = Path.Combine(sroot, "atomic_dir");
+        Directory.CreateDirectory(adir);
+        bool dirFailed = false;
+        try { MainWindow.CopySeedFileAtomic(asrc, adir); } catch { dirFailed = true; }
+        bool atomicOk = File.ReadAllText(adst) == "new-content" && dirFailed && Directory.Exists(adir)
+          && Directory.GetFiles(sroot, ".tg-seed-*.tmp").Length == 0;
+        Check("内置脚本播种：模板更新覆盖未改动副本、用户修改不覆盖并取消跟踪、新增内置脚本复制、旧版哈希认领未改旧副本（单脚本多历史哈希）、原子替换无残留临时文件",
+          first && second && third && legacyOk && atomicOk,
+          "first=" + first + " second=" + second + " third=" + third + " legacy=" + legacyOk + " atomic=" + atomicOk);
       } catch (Exception ex) { Check("内置脚本播种更新", false, ex.ToString()); }
 
       // 18.29 脚本风险确认覆盖新指令
