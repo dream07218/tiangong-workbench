@@ -2,6 +2,22 @@
 
 本项目的发布版本记录。版本号以仓库根目录 `VERSION` 为准，每个版本的发布说明见 `release-notes/vX.Y.Z.md`。
 
+## v4.1.9 — 2027-01-01
+
+### 修复（逐项对应第十四轮专家复审 10 项缺陷，详见 `release-notes/v4.1.9.md`）
+
+- **卸载重解析点防护（P1）**：`Uninstall` 在改动任何快捷方式/清单/文件前执行 `EnsureNoReparseTree` 整树预检，发现 junction/symlink 直接拒绝并保持现场；`RemoveManifestFiles` 逐文件再校验重解析组件，空目录清理改为手工遍历并跳过重解析子目录。E2E 验证卸载 junction 时外部文件一个不删。
+- **恢复成功清理顺序（P1）**：`RecoverPendingInstall` 改为先删除恢复日志提交成功、再清理备份；日志删除失败时保留完整备份供下次幂等重试，消除“日志存在但备份已删”的永久 fail-closed 卡死窗口。
+- **快捷方式快照前移（P1）**：快捷方式本体与 `.tiangong-backup` 侧边备份在写恢复日志前完成快照并记录 `present/absent` 状态，`SnapshotShortcut` 失败即中止；回滚仅在明确记录 `absent` 时删除本次新建快捷方式，旧日志无状态且无快照时保守不动。E2E 验证升级载荷阶段失败不会误删已有桌面快捷方式。
+- **播种原子替换（P2）**：`CopySeedFileAtomic` 使用同目录唯一临时文件 + `Flush(true)` + 原子替换，成功后才更新 `.tg-seeded.tsv`，避免半截脚本被误判为用户修改；自测验证无残留临时文件且失败时保留原目标。
+- **单行 `If` 嵌套外层 `Else`（P2）**：重写单行 `If` 的 `Else` 终止与配对规则，`If True Then If False Then x = 1 Else x = 2 Else x = 3` 等组合正确解析执行，嵌套 `If` 后的外层 `Else` 不再被当成未知命令；自测扩展对应断言。
+- **严格元数据校验（P2）**：`ReadManifest`/`ReadBackupHashes`/`RestoreAuxFromBackup`/`RestoreRegistryState` 严格拒绝非法/重复/截断行、未知哈希与缺失 SHA256，注册表快照先完整校验再改动现有卸载项；E2E 新增三项负向检查。
+- **服务目录树所有者校验（P2）**：新增 `ValidateTrustedServiceTree` 在重建 ACL 前递归检查整棵服务目录树的重解析点与每个文件/目录条目的 Owner，不可信子项 fail-closed；新增 DEV 命令 `--test-service-owner` 与 E2E 校验。
+- **持久化写入全部原子化（P3）**：`WriteAllBytesDurable`/`CopyFileDurable`/`WriteAuxBackupMarker`/`WriteJournal` 统一唯一临时文件 + `Flush(true)` + 原子替换并拒绝重解析路径，修正注释与文档口径。
+- **跨机器可复现构建（P3）**：新增 `fetch-net48-ref.ps1` 固定 .NET Framework 4.8 参考程序集 1.0.3，构建改用 `/noconfig /nostdlib+` 与显式参考程序集，不读取本机 GAC 与 `csc.rsp`。
+- **扩展键集合补全（P3）**：`Native.IsExtendedKey` 补齐 PrintScreen、Win 键、菜单键、小键盘除号、NumLock、右 Ctrl/Alt 等扩展键，自测断言覆盖。
+- **测试**：主程序自测保持 87 项全部通过；安装器端到端测试基线增至 87 项全部通过（新增严格清单/辅助标记/注册表快照、升级失败保留快捷方式、卸载 junction 预检、服务目录树所有者与 junction 校验；管理员全用户正向用例额外 6 项不计入文档基线）。
+
 ## v4.1.8 — 2027-01-01
 
 ### 修复（逐项对应第十三轮专家复审 9 项缺陷与验证盲区补强，详见 `release-notes/v4.1.8.md`）

@@ -527,6 +527,113 @@ try {
   Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $rootBak, $rootRec, $rootStage, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
 
+  # ---------- 4g. 严格清单与回滚元数据校验：截断/非法清单、缺少哈希的辅助标记、非法注册表快照都应 fail-closed ----------
+  $strictApp = Join-Path $work 'strict_manifest_app'
+  New-Item -ItemType Directory -Force -Path $strictApp | Out-Null
+  Copy-Item -LiteralPath $appExe2 -Destination (Join-Path $strictApp '天工工作台.exe') -Force
+  Copy-Item -LiteralPath (Join-Path $app2 '.tiangong-manifest.tsv') -Destination (Join-Path $strictApp '.tiangong-manifest.tsv') -Force
+  [IO.File]::AppendAllText((Join-Path $strictApp '.tiangong-manifest.tsv'), "broken-manifest-line`n", (New-Object Text.UTF8Encoding($false)))
+  $codeStrict = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $strictApp)
+  Check '非法安装清单：卸载拒绝且不删除任何文件（不再静默跳过坏行）' ($codeStrict -ne 0 -and (Test-Path -LiteralPath (Join-Path $strictApp '天工工作台.exe')) -and (Test-Path -LiteralPath (Join-Path $strictApp '.tiangong-manifest.tsv'))) "exit=$codeStrict"
+  Remove-Item -LiteralPath $strictApp -Recurse -Force -ErrorAction SilentlyContinue
+
+  function Get-TestRegistrySnapshotLines {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('present')
+    $cur = Get-ItemProperty -LiteralPath "$testReg\Uninstall" -ErrorAction SilentlyContinue
+    if ($cur) {
+      foreach ($prop in $cur.PSObject.Properties) {
+        if ($prop.Name -like 'PS*') { continue }
+        $val = ([string]$prop.Value) -replace "`t", ' ' -replace "`r", ' ' -replace "`n", ' '
+        $lines.Add("string`t$($prop.Name)`t$val")
+      }
+    }
+    return $lines.ToArray()
+  }
+
+  $auxRec = Join-Path $work 'recover_aux_nohash_app'
+  $auxBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  $auxStage = Join-Path $workRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $auxRec, $auxBak, $auxStage | Out-Null
+  [IO.File]::WriteAllText((Join-Path $auxRec 'keep.txt'), 'KEEP-AUX', [Text.Encoding]::UTF8)
+  Copy-Item -LiteralPath (Join-Path $service 'uninstall.exe') -Destination (Join-Path $auxBak '__uninstaller.exe') -Force
+  [IO.File]::WriteAllText((Join-Path $auxBak '__helper_marker.txt'), "existed`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $auxBak '__uninstall_registry.txt'), (Get-TestRegistrySnapshotLines), (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($auxRec, $auxBak, $auxStage), (New-Object Text.UTF8Encoding($false)))
+  $codeAux = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $auxKept = ($codeAux -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $auxBak) -and (Test-Path -LiteralPath (Join-Path $auxRec 'keep.txt'))
+  Check '辅助文件回滚标记缺少 SHA256 哈希时拒绝恢复并保留日志/备份' $auxKept "exit=$codeAux"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $auxBak, $auxRec, $auxStage, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  $badRegRec = Join-Path $work 'recover_badreg_app'
+  $badRegBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  $badRegStage = Join-Path $workRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $badRegRec, $badRegBak, $badRegStage | Out-Null
+  New-Item -Path "$testReg\Uninstall" -Force | Out-Null
+  Set-ItemProperty -LiteralPath "$testReg\Uninstall" -Name 'ReviewSentinel' -Value 'KEEP-ME'
+  [IO.File]::WriteAllText((Join-Path $badRegRec 'keep.txt'), 'KEEP-REG', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $badRegBak '__uninstall_registry.txt'), "present`nbroken-registry-line`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($badRegRec, $badRegBak, $badRegStage), (New-Object Text.UTF8Encoding($false)))
+  $codeBadReg = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $regAfterBad = Get-ItemProperty -LiteralPath "$testReg\Uninstall" -ErrorAction SilentlyContinue
+  $badRegKept = ($codeBadReg -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $badRegBak) -and (Test-Path -LiteralPath (Join-Path $badRegRec 'keep.txt')) -and $regAfterBad -and ($regAfterBad.ReviewSentinel -eq 'KEEP-ME')
+  Check '注册表回滚快照含非法行时先校验后改动：恢复失败、保留现场且现有卸载项不被先删除' $badRegKept "exit=$codeBadReg sentinel=$($regAfterBad.ReviewSentinel)"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $badRegBak, $badRegRec, $badRegStage, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item function:Get-TestRegistrySnapshotLines -ErrorAction SilentlyContinue
+
+  # ---------- 4i. 升级在载荷阶段失败：必须保留安装前已存在的桌面快捷方式（快照前移） ----------
+  $deskSaveForFail = Join-Path $work 'desk_before_shortcut_fail.lnk'
+  Copy-Item -LiteralPath $deskLnk -Destination $deskSaveForFail -Force
+  $codeMakeLnk = Invoke-Exe $Setup @('--test-create-shortcut', $deskLnk, $appExe2)
+  $lockOfficial = Join-Path $app2 '使用说明.md'
+  $lockStream = $null
+  try {
+    $lockStream = [IO.File]::Open($lockOfficial, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $codeShortcutFail = Invoke-Exe $Setup @('--silent-install', $app2, '--no-desktop')
+  } finally {
+    if ($lockStream) { $lockStream.Dispose() }
+  }
+  $scFailTargetFile = Join-Path $work 'shortcut_target_after_fail.txt'
+  $null = Invoke-Exe $Setup @('--test-shortcut-target', $deskLnk, $scFailTargetFile)
+  $scFailTarget = if (Test-Path -LiteralPath $scFailTargetFile) { [IO.File]::ReadAllText($scFailTargetFile, [Text.Encoding]::UTF8).Trim() } else { '' }
+  $shortcutKept = ($codeMakeLnk -eq 0) -and ($codeShortcutFail -ne 0) -and (Test-Path -LiteralPath $deskLnk) -and ($scFailTarget -ieq $appExe2) -and (-not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')))
+  Check '升级在载荷写入阶段失败时保留安装前已有的桌面快捷方式（不再误删）' $shortcutKept "exit=$codeShortcutFail target=$scFailTarget"
+  Copy-Item -LiteralPath $deskSaveForFail -Destination $deskLnk -Force
+  Remove-Item -LiteralPath $deskSaveForFail, $scFailTargetFile -Force -ErrorAction SilentlyContinue
+
+  # ---------- 4j. 卸载重解析点预检：脚本子目录被替换为 junction 时拒绝卸载且外部文件与安装目录保持原样 ----------
+  $rpUninstApp = Join-Path $work 'uninstall_junction_app'
+  Set-ItemProperty -LiteralPath "$testReg\Uninstall" -Name InstallLocation -Value $rpUninstApp
+  $codeRpInstall = Invoke-Exe $Setup @('--silent-install', $rpUninstApp, '--no-desktop')
+  $rpWeb = Join-Path $rpUninstApp '脚本库\网页'
+  $rpOutside = Join-Path $work 'uninstall_junction_outside'
+  $rpUninstOk = $false
+  $rpUninstDetail = "install=$codeRpInstall"
+  if ($codeRpInstall -eq 0 -and (Test-Path -LiteralPath $rpWeb)) {
+    Move-Item -LiteralPath $rpWeb -Destination $rpOutside
+    $rpOutsideBefore = @(Get-ChildItem -LiteralPath $rpOutside -File | Sort-Object Name)
+    $rpOutsideCount = $rpOutsideBefore.Count
+    $rpOutsideFile = $rpOutsideBefore | Select-Object -First 1
+    $rpOutsideHashBefore = if ($rpOutsideFile) { (Get-FileHash -LiteralPath $rpOutsideFile.FullName -Algorithm SHA256).Hash } else { '' }
+    & cmd.exe /c mklink /J "$rpWeb" "$rpOutside" | Out-Null
+    try {
+      $codeRpUninst = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $rpUninstApp)
+      $rpOutsideAfter = @(Get-ChildItem -LiteralPath $rpOutside -File | Sort-Object Name)
+      $rpOutsideHashAfter = if ($rpOutsideFile -and (Test-Path -LiteralPath $rpOutsideFile.FullName)) { (Get-FileHash -LiteralPath $rpOutsideFile.FullName -Algorithm SHA256).Hash } else { '' }
+      $rpUninstOk = ($rpOutsideCount -gt 0) -and ($codeRpUninst -ne 0) -and ($rpOutsideAfter.Count -eq $rpOutsideCount) -and ($rpOutsideHashBefore -eq $rpOutsideHashAfter) -and (Test-Path -LiteralPath (Join-Path $rpUninstApp '天工工作台.exe')) -and (Test-Path -LiteralPath (Join-Path $rpUninstApp '.tiangong-manifest.tsv'))
+      $rpUninstDetail = "exit=$codeRpUninst before=$rpOutsideCount after=$($rpOutsideAfter.Count)"
+    } finally {
+      & cmd.exe /c rmdir "$rpWeb" | Out-Null
+    }
+  }
+  Check '卸载前整树重解析点预检：脚本子目录为 junction 时拒绝卸载，外部文件与安装目录均未被改动' $rpUninstOk $rpUninstDetail
+  Set-ItemProperty -LiteralPath "$testReg\Uninstall" -Name InstallLocation -Value $app2
+  $null = Invoke-Exe $Setup @('--test-create-shortcut', $menuLnk, $appExe2)
+  Remove-Item -LiteralPath ($menuLnk + '.tiangong-backup') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $rpUninstApp, $rpOutside -Recurse -Force -ErrorAction SilentlyContinue
+
   # ---------- 5. 卸载（当前安装为换目录后的 app2）：只删清单内未改动文件，保留用户脚本，自清理助手/日志 ----------
   $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app2)
   Check '静默卸载返回 0' ($code -eq 0) "exit=$code"
@@ -587,6 +694,19 @@ try {
   $codeAdm = Invoke-Exe $Setup @('--test-admin-member', 'S-1-5-32-544')
   $codeUsr = Invoke-Exe $Setup @('--test-admin-member', 'S-1-5-32-545')
   Check '管理员所有者可信判定：Administrators 组 SID 接受、Users 组 SID 拒绝' ($codeAdm -eq 0 -and $codeUsr -eq 1) "admins=$codeAdm users=$codeUsr"
+  $ownerProbe = Join-Path $work 'owner_probe_dir'
+  New-Item -ItemType Directory -Force -Path $ownerProbe | Out-Null
+  [IO.File]::WriteAllText((Join-Path $ownerProbe 'probe.txt'), 'probe', (New-Object Text.UTF8Encoding($false)))
+  $codeOwner = Invoke-Exe $Setup @('--test-service-owner', $ownerProbe)
+  $expectOwner = if ($isAdmin) { 0 } else { 1 }
+  Check '服务目录树所有者校验：当前账户自有目录在管理员/非管理员环境下判定符合预期' ($codeOwner -eq $expectOwner) "exit=$codeOwner expect=$expectOwner"
+  $ownerLink = Join-Path $work 'owner_probe_junction'
+  & cmd.exe /c mklink /J "$ownerLink" "$ownerProbe" | Out-Null
+  try {
+    $codeOwnerLink = Invoke-Exe $Setup @('--test-service-owner', $ownerLink)
+    Check '服务目录树所有者校验：树内出现 junction 时拒绝' ($codeOwnerLink -eq 1) "exit=$codeOwnerLink"
+  } finally { & cmd.exe /c rmdir "$ownerLink" | Out-Null }
+  Remove-Item -LiteralPath $ownerProbe -Recurse -Force -ErrorAction SilentlyContinue
 
   # ---------- 9. 重解析点防护：安装根目录或已有脚本子目录为 junction 时在写入前拒绝 ----------
   $rpReal = Join-Path $work 'junction_real'

@@ -454,7 +454,7 @@ namespace QmModern {
     }
 
     St ParseIfBody(Expr cond, string missingThenMsg) {
-      if (pos < toks.Count) return ParseInlineIfBody(cond, cond.Line);
+      if (pos < toks.Count) return ParseInlineIfBody(cond, cond.Line, false);
       IfSt st = new IfSt { Line = cond.Line };
       idx++; // 跳过 If 头行
       Block body = ParseBlock("ELSEIF", "ELSE", "END IF");
@@ -499,14 +499,17 @@ namespace QmModern {
     }
 
     // 单行 If/IfColor 的 Then/Else 子句解析（支持冒号分隔多条语句、Else、嵌套单行 If 与完整简单语句）
-    St ParseInlineIfBody(Expr cond, int line) {
+    // 规则：Else 绑定最近的未匹配 If；嵌套 If 消费掉自己的 Else 后，后续第一个 Else 留给外层 If。
+    St ParseInlineIfBody(Expr cond, int line, bool nested) {
       IfSt st = new IfSt { Line = line };
       Block tb = ParseInlineBlock(true);
       st.Branches.Add(new KeyValuePair<Expr, Block>(cond, tb));
       if (IsWord(Cur, "Else")) {
         pos++;
-        st.ElseBody = ParseInlineBlock(false);
+        st.ElseBody = ParseInlineBlock(true);
       }
+      if (!nested && IsWord(Cur, "Else"))
+        throw new QError(curLine, "单行 If 语句有多余内容: Else");
       return st;
     }
 
@@ -515,13 +518,13 @@ namespace QmModern {
       while (true) {
         while (IsOp(Cur, ":")) pos++;
         if (pos >= toks.Count) break;
-        if (stopAtElse && IsWord(Cur, "Else")) break;
+        if (IsWord(Cur, "Else")) break; // Else 始终结束当前 Then/Else 子句，由外层 If 决定是否消费
         if (IsWord(Cur, "ElseIf")) throw new QError(curLine, "单行 If 不支持 ElseIf，请改为多行 If/ElseIf/End If");
-        St s = ParseInlineStatement(stopAtElse);
+        St s = ParseInlineStatement(true);
         if (s != null) b.Stmts.Add(s);
         if (IsOp(Cur, ":")) { pos++; continue; }
         if (pos >= toks.Count) break;
-        if (stopAtElse && IsWord(Cur, "Else")) break;
+        if (IsWord(Cur, "Else")) break;
         throw new QError(curLine, "单行 If 语句有多余内容: " + (Cur == null ? "" : Cur.Text));
       }
       return b;
@@ -542,7 +545,7 @@ namespace QmModern {
           pos++;
           Expr c = ParseCondUntilThen();
           if (pos >= toks.Count) throw new QError(curLine, "嵌套的单行 If 缺少 Then 后的语句");
-          return ParseInlineIfBody(c, curLine);
+          return ParseInlineIfBody(c, curLine, true);
         }
         case "IFCOLOR": {
           pos++;
@@ -555,7 +558,7 @@ namespace QmModern {
           if (!IsWord(Cur, "Then")) throw new QError(curLine, "IfColor 缺少 Then");
           pos++;
           if (pos >= toks.Count) throw new QError(curLine, "嵌套的单行 IfColor 缺少 Then 后的语句");
-          return ParseInlineIfBody(new CallE { Name = "__IFCOLOR", Args = a, Line = curLine }, curLine);
+          return ParseInlineIfBody(new CallE { Name = "__IFCOLOR", Args = a, Line = curLine }, curLine, true);
         }
         case "DIM": {
           DimSt ds = new DimSt { Line = curLine };

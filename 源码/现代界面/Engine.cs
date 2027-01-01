@@ -60,7 +60,11 @@ namespace QmModern {
 
     public static bool IsExtendedKey(int vk) {
       switch (vk) {
-        case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28: case 0x2D: case 0x2E: return true;
+        // 方向键、编辑键、小键盘除号/NumLock、右 Ctrl/Alt、Win 键、菜单键、PrintScreen 等需要 KEYEVENTF_EXTENDEDKEY
+        case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+        case 0x2C: case 0x2D: case 0x2E:
+        case 0x5B: case 0x5C: case 0x5D:
+        case 0x6F: case 0x90: case 0xA3: case 0xA5: return true;
       }
       return false;
     }

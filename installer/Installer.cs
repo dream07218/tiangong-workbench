@@ -19,18 +19,18 @@ using Microsoft.Win32;
 
 #if UNINSTALLER_BUILD
 [assembly: AssemblyTitle("天工工作台 卸载程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.8 卸载程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.9 卸载程序")]
 #else
 [assembly: AssemblyTitle("天工工作台 安装程序")]
-[assembly: AssemblyDescription("天工工作台 v4.1.8 安装程序")]
+[assembly: AssemblyDescription("天工工作台 v4.1.9 安装程序")]
 #endif
 [assembly: AssemblyCompany("天工工作台项目组")]
 [assembly: AssemblyProduct("天工工作台")]
 [assembly: AssemblyCopyright("Copyright © 2026 天工工作台项目组")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyVersion("4.1.8.0")]
-[assembly: AssemblyFileVersion("4.1.8.0")]
-[assembly: AssemblyInformationalVersion("4.1.8")]
+[assembly: AssemblyVersion("4.1.9.0")]
+[assembly: AssemblyFileVersion("4.1.9.0")]
+[assembly: AssemblyInformationalVersion("4.1.9")]
 
 namespace TianGongSetup
 {
@@ -75,7 +75,7 @@ namespace TianGongSetup
   static class Program
   {
     public const string AppName = "天工工作台";
-    public const string AppVersion = "4.1.8";
+    public const string AppVersion = "4.1.9";
     public const string AppExe = "天工工作台.exe";
     public const string Publisher = "天工工作台项目组";
     public const string ProjectUrl = "https://github.com/dream07218/tiangong-workbench";
@@ -371,11 +371,13 @@ namespace TianGongSetup
       catch { return false; }
     }
 
-    static bool IsTrustedServiceOwner(string path)
+    static bool IsTrustedEntryOwner(string path, bool directory)
     {
       try
       {
-        DirectorySecurity sec = Directory.GetAccessControl(path, AccessControlSections.Owner);
+        FileSystemSecurity sec = directory
+          ? (FileSystemSecurity)Directory.GetAccessControl(path, AccessControlSections.Owner)
+          : (FileSystemSecurity)File.GetAccessControl(path, AccessControlSections.Owner);
         SecurityIdentifier owner = (SecurityIdentifier)sec.GetOwner(typeof(SecurityIdentifier));
         if (owner == null) return false;
         // 无 UAC/内置管理员等环境由管理员本人创建目录时所有者可能是当前提升账户，也属于可信管理员所有者
@@ -389,6 +391,39 @@ namespace TianGongSetup
         return IsAdministratorsGroupMemberSid(owner);
       }
       catch { return false; }
+    }
+
+    static bool IsTrustedServiceOwner(string path)
+    {
+      return IsTrustedEntryOwner(path, true);
+    }
+
+    // 在重建 ACL 之前遍历校验整棵服务目录树：拒绝重解析点，并确保每个已有子项的所有者都可信，
+    // 防止旧版本遗留的低权限用户自有子目录在仅重建 DACL 后仍保留 Owner 权限（所有者可自行改回 DACL）。
+    static void ValidateTrustedServiceTree(string root)
+    {
+      if (!Directory.Exists(root)) return;
+      Stack<string> stack = new Stack<string>();
+      stack.Push(root);
+      while (stack.Count > 0)
+      {
+        string cur = stack.Pop();
+        FileAttributes attr;
+        try { attr = File.GetAttributes(cur); }
+        catch (Exception ex) { throw new InvalidOperationException("无法读取服务目录条目属性：" + cur + " :: " + ex.Message); }
+        if ((attr & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidOperationException("服务目录树不能包含重解析点（junction/symlink）：" + cur);
+        bool isDir = (attr & FileAttributes.Directory) != 0;
+        if (!IsTrustedEntryOwner(cur, isDir))
+          throw new InvalidOperationException("服务目录条目所有者不可信（必须为 Administrators、SYSTEM 或本机管理员组成员）：" + cur + "。请管理员检查并清理该目录后重试。");
+        if (isDir)
+        {
+          string[] entries;
+          try { entries = Directory.GetFileSystemEntries(cur); }
+          catch (Exception ex) { throw new InvalidOperationException("无法枚举服务目录：" + cur + " :: " + ex.Message); }
+          for (int i = 0; i < entries.Length; i++) stack.Push(entries[i]);
+        }
+      }
     }
 
     static void ApplyFreshAclToTree(string path)
@@ -440,6 +475,7 @@ namespace TianGongSetup
           throw new InvalidOperationException("服务目录不能是重解析点（junction/symlink）：" + svc);
         if (!IsTrustedServiceOwner(svc))
           throw new InvalidOperationException("服务目录已存在但所有者不可信（必须为 Administrators 或 SYSTEM）：" + svc + "。请管理员检查并清理该目录后重试。");
+        ValidateTrustedServiceTree(svc);
         ApplyFreshAclToTree(svc);
       }
       else
@@ -631,19 +667,29 @@ namespace TianGongSetup
       }
     }
 
-    // 持久化写盘工具：所有回滚备份正文、恢复文件与元数据先写临时文件并 Flush(true)，再原子替换，
-    // 避免断电时哈希/标记已落盘而备份正文或新文件仍停留在系统缓存。
+    // 持久化写盘工具：所有回滚备份正文、恢复文件与元数据先写唯一临时文件并 Flush(true)，再原子替换目标路径。
+    // 避免断电时目标被截断，也避免多个写入者共用固定 .tmp 名称互相覆盖。
+    static string UniqueTempPath(string path)
+    {
+      return path + ".d-" + Guid.NewGuid().ToString("N") + ".tmp";
+    }
+
     static void WriteAllBytesDurable(string path, byte[] bytes)
     {
       if (IsReparseEntry(path)) throw new InvalidOperationException("拒绝写入重解析点路径：" + path);
       string dir = Path.GetDirectoryName(path);
       if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-      if (File.Exists(path)) { try { File.SetAttributes(path, FileAttributes.Normal); } catch { } }
-      using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+      string tmp = UniqueTempPath(path);
+      try
       {
-        fs.Write(bytes, 0, bytes.Length);
-        fs.Flush(true);
+        using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+          fs.Write(bytes, 0, bytes.Length);
+          fs.Flush(true);
+        }
+        ReplaceFileDurable(tmp, path);
       }
+      catch { TryDeleteFileQuiet(tmp); throw; }
     }
 
     static void CopyFileDurable(string src, string dst, bool overwrite)
@@ -651,13 +697,24 @@ namespace TianGongSetup
       if (IsReparseEntry(dst)) throw new InvalidOperationException("拒绝写入重解析点路径：" + dst);
       string dir = Path.GetDirectoryName(dst);
       if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-      if (overwrite && File.Exists(dst)) { try { File.SetAttributes(dst, FileAttributes.Normal); } catch { } }
-      using (FileStream input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
-      using (FileStream output = new FileStream(dst, overwrite ? FileMode.Create : FileMode.CreateNew, FileAccess.Write, FileShare.None))
+      if (!overwrite && (File.Exists(dst) || Directory.Exists(dst))) throw new IOException("目标文件已存在：" + dst);
+      string tmp = UniqueTempPath(dst);
+      try
       {
-        input.CopyTo(output, 81920);
-        output.Flush(true);
+        using (FileStream input = new FileStream(src, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (FileStream output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+          input.CopyTo(output, 81920);
+          output.Flush(true);
+        }
+        if (overwrite) ReplaceFileDurable(tmp, dst);
+        else
+        {
+          if (File.Exists(dst) || Directory.Exists(dst)) throw new IOException("目标文件已存在：" + dst);
+          File.Move(tmp, dst);
+        }
       }
+      catch { TryDeleteFileQuiet(tmp); throw; }
     }
 
     static void ReplaceFileDurable(string tmp, string dst)
@@ -677,17 +734,7 @@ namespace TianGongSetup
 
     static void WriteTextDurableAtomic(string path, string text)
     {
-      string tmp = path + ".tmp";
-      try
-      {
-        WriteAllBytesDurable(tmp, new UTF8Encoding(false).GetBytes(text ?? ""));
-        ReplaceFileDurable(tmp, path);
-      }
-      catch
-      {
-        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-        throw;
-      }
+      WriteAllBytesDurable(path, new UTF8Encoding(false).GetBytes(text ?? ""));
     }
 
     static void TryDeleteFileQuiet(string path)
@@ -979,18 +1026,33 @@ namespace TianGongSetup
       if (lines.Length == 0 || lines[0].Trim('\uFEFF', ' ', '\t', '\r') != ManifestHeader)
         throw new InvalidDataException("安装清单格式无效。");
       InstallManifest m = new InstallManifest();
+      bool versionSeen = false;
       for (int i = 1; i < lines.Length; i++)
       {
         string line = lines[i];
         if (string.IsNullOrEmpty(line)) continue;
         string[] p = line.Split('\t');
-        if (p.Length == 2 && p[0] == "version") m.Version = p[1];
+        if (p.Length == 2 && p[0] == "version" && p[1].Length > 0)
+        {
+          if (versionSeen) throw new InvalidDataException("安装清单包含重复的版本行（第 " + (i + 1) + " 行）。");
+          m.Version = p[1];
+          versionSeen = true;
+        }
         else if (p.Length == 3 && p[0] == "file")
         {
           string rel = NormalizeRel(p[2]);
-          if (rel != null && p[1].Length == 64) m.Files[rel] = p[1].ToLowerInvariant();
+          if (!IsHexHash(p[1]) || rel == null)
+            throw new InvalidDataException("安装清单包含无效的文件行（第 " + (i + 1) + " 行）。");
+          if (m.Files.ContainsKey(rel))
+            throw new InvalidDataException("安装清单包含重复的文件记录：" + rel);
+          m.Files[rel] = p[1].ToLowerInvariant();
+        }
+        else
+        {
+          throw new InvalidDataException("安装清单包含无法识别的行（第 " + (i + 1) + " 行）。");
         }
       }
+      if (!versionSeen) throw new InvalidDataException("安装清单缺少版本行。");
       return m;
     }
 
@@ -1271,18 +1333,27 @@ namespace TianGongSetup
       }
     }
 
-    static bool BackupSnapshot(string src, string dst)
+    // 在写恢复日志/修改系统之前快照快捷方式本体：先写内容再写 linkstate 标记。
+    // 与侧边备份状态（tag.state）分开命名，便于区分“快捷方式本体快照”和“.tiangong-backup”侧边备份快照。
+    static void SnapshotShortcut(string lnkPath, string snapshotDir, string tag)
     {
-      string tmp = dst + ".tmp";
+      Directory.CreateDirectory(snapshotDir);
+      string snap = Path.Combine(snapshotDir, tag + ".lnk");
+      string state = Path.Combine(snapshotDir, tag + ".linkstate");
+      if (!File.Exists(lnkPath))
+      {
+        WriteTextDurableAtomic(state, "absent");
+        return;
+      }
       try
       {
-        if (!File.Exists(src)) return false;
-        Directory.CreateDirectory(Path.GetDirectoryName(dst));
-        CopyFileDurable(src, tmp, true);
-        ReplaceFileDurable(tmp, dst);
-        return true;
+        CopyFileDurable(lnkPath, snap, true);
+        WriteTextDurableAtomic(state, "present");
       }
-      catch { TryDeleteFileQuiet(tmp); return false; }
+      catch (Exception ex)
+      {
+        throw new InvalidOperationException("备份快捷方式快照失败：" + lnkPath + " :: " + ex.Message, ex);
+      }
     }
 
     // 快照快捷方式对应的原始用户备份副本（.tiangong-backup）：记录 present/absent 与内容，
@@ -1339,22 +1410,38 @@ namespace TianGongSetup
       catch (Exception ex) { Log("恢复快捷方式备份失败: " + lnkPath + " :: " + ex.Message); return false; }
     }
 
-    static bool RestoreOneShortcut(string lnk, string snapshot, bool hadSnapshot, string installDir)
+    static bool RestoreOneShortcut(string lnk, string snapshotDir, string tag, string installDir)
     {
       try
       {
-        if (hadSnapshot && File.Exists(snapshot))
+        string snapshot = Path.Combine(snapshotDir, tag + ".lnk");
+        string statePath = Path.Combine(snapshotDir, tag + ".linkstate");
+        string state = File.Exists(statePath) ? File.ReadAllText(statePath, Encoding.UTF8).Trim() : "";
+        bool hasSnapshot = File.Exists(snapshot);
+        if (state == "present" || (state.Length == 0 && hasSnapshot))
         {
+          // 有明确 present 标记，或旧版备份目录里只有快照文件（兼容旧日志）：恢复原始快捷方式
+          if (!hasSnapshot) { Log("恢复快捷方式失败：缺少快照 " + snapshot); return false; }
           if (File.Exists(lnk)) { File.SetAttributes(lnk, FileAttributes.Normal); File.Delete(lnk); }
           Directory.CreateDirectory(Path.GetDirectoryName(lnk));
           CopyFileDurable(snapshot, lnk, true);
         }
-        else if (File.Exists(lnk) && IsPathInside(GetShortcutTarget(lnk), installDir))
+        else if (state == "absent")
         {
-          File.SetAttributes(lnk, FileAttributes.Normal);
-          File.Delete(lnk);
-          RestoreShortcutBackup(lnk);
+          // 明确记录安装前不存在快捷方式：删除本次新建且指向安装目录的快捷方式
+          if (File.Exists(lnk) && IsPathInside(GetShortcutTarget(lnk), installDir))
+          {
+            File.SetAttributes(lnk, FileAttributes.Normal);
+            File.Delete(lnk);
+            RestoreShortcutBackup(lnk);
+          }
         }
+        else if (state.Length != 0)
+        {
+          Log("恢复快捷方式失败：无效状态标记 " + statePath);
+          return false;
+        }
+        // 既无状态标记也无快照（旧版日志在快照前中断）：无法证明快捷方式原本不存在，保守不动，避免误删已有快捷方式。
         return true;
       }
       catch (Exception ex) { Log("回滚快捷方式失败: " + lnk + " :: " + ex.Message); return false; }
@@ -1454,18 +1541,38 @@ namespace TianGongSetup
           Log("恢复卸载注册表失败：快照为空");
           return false;
         }
-        RegistryKey root = UninstallRegistryRoot();
-        if (lines[0].Trim() == "absent")
-        {
-          root.DeleteSubKeyTree(EffectiveUninstallKey(), false);
-          return true;
-        }
-        if (lines[0].Trim() != "present")
+        string head = lines[0].Trim();
+        bool absent = head == "absent";
+        if (!absent && head != "present")
         {
           Log("恢复卸载注册表失败：快照格式无效");
           return false;
         }
+        // 先完整校验快照，再改动注册表：损坏快照不能先删掉当前卸载项再失败。
+        List<string> kinds = new List<string>();
+        List<string> names = new List<string>();
+        List<string> values = new List<string>();
+        for (int i = 1; i < lines.Length; i++)
+        {
+          if (string.IsNullOrEmpty(lines[i])) continue;
+          if (absent) { Log("恢复卸载注册表失败：absent 快照不应包含值行（第 " + (i + 1) + " 行）"); return false; }
+          string[] p = lines[i].Split(new char[] { '\t' }, 3);
+          if (p.Length != 3) { Log("恢复卸载注册表失败：快照第 " + (i + 1) + " 行格式无效"); return false; }
+          if (p[0] == "dword")
+          {
+            int n;
+            if (!int.TryParse(p[2], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out n))
+            { Log("恢复卸载注册表失败：快照第 " + (i + 1) + " 行 DWORD 无效"); return false; }
+            values.Add(n.ToString(System.Globalization.CultureInfo.InvariantCulture));
+          }
+          else if (p[0] == "string") values.Add(p[2]);
+          else { Log("恢复卸载注册表失败：快照第 " + (i + 1) + " 行类型未知"); return false; }
+          kinds.Add(p[0]);
+          names.Add(p[1]);
+        }
+        RegistryKey root = UninstallRegistryRoot();
         root.DeleteSubKeyTree(EffectiveUninstallKey(), false);
+        if (absent) return true;
         using (RegistryKey k = root.CreateSubKey(EffectiveUninstallKey()))
         {
           if (k == null)
@@ -1473,16 +1580,10 @@ namespace TianGongSetup
             Log("恢复卸载注册表失败：无法创建注册表项");
             return false;
           }
-          for (int i = 1; i < lines.Length; i++)
+          for (int i = 0; i < kinds.Count; i++)
           {
-            string[] p = lines[i].Split(new char[] { '\t' }, 3);
-            if (p.Length != 3) continue;
-            if (p[0] == "dword")
-            {
-              int n;
-              if (int.TryParse(p[2], out n)) k.SetValue(p[1], n, RegistryValueKind.DWord);
-            }
-            else if (p[0] == "string") k.SetValue(p[1], p[2], RegistryValueKind.String);
+            if (kinds[i] == "dword") k.SetValue(names[i], int.Parse(values[i], System.Globalization.CultureInfo.InvariantCulture), RegistryValueKind.DWord);
+            else k.SetValue(names[i], values[i], RegistryValueKind.String);
           }
         }
         return true;
@@ -1519,22 +1620,24 @@ namespace TianGongSetup
       string jp = JournalPath();
       if (File.Exists(jp))
         throw new InvalidOperationException("存在尚未完成的恢复日志，拒绝覆盖：" + jp);
-      string tmp = jp + ".tmp";
+      if (IsReparseEntry(jp))
+        throw new InvalidOperationException("恢复日志路径是重解析点，拒绝写入：" + jp);
+      string tmp = jp + ".d-" + Guid.NewGuid().ToString("N") + ".tmp";
       byte[] data = new UTF8Encoding(false).GetBytes(dir + "\r\n" + backup + "\r\n" + (staging ?? "") + "\r\n");
-      using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-      {
-        fs.Write(data, 0, data.Length);
-        fs.Flush(true); // 必须先把元数据与内容刷到磁盘，再原子改名；否则断电可能丢失/截断恢复日志
-      }
       try
       {
+        using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+          fs.Write(data, 0, data.Length);
+          fs.Flush(true); // 必须先把元数据与内容刷到磁盘，再原子改名；否则断电可能丢失/截断恢复日志
+        }
         if (File.Exists(jp))
           throw new InvalidOperationException("存在尚未完成的恢复日志，拒绝覆盖：" + jp);
         File.Move(tmp, jp);
       }
       catch
       {
-        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+        TryDeleteFileQuiet(tmp);
         throw;
       }
     }
@@ -1616,14 +1719,23 @@ namespace TianGongSetup
       string p = Path.Combine(backup, "__files.sha256");
       hasManifest = File.Exists(p);
       if (!hasManifest) return map;
+      int lineNo = 0;
       foreach (string raw in File.ReadAllLines(p, Encoding.UTF8))
       {
+        lineNo++;
         string line = raw ?? "";
+        if (line.Length == 0) continue;
         int tab = line.IndexOf('\t');
-        if (tab <= 0 || tab >= line.Length - 1) continue;
-        string rel = NormalizeRel(line.Substring(0, tab));
-        string hash = line.Substring(tab + 1).Trim().ToLowerInvariant();
-        if (rel != null && hash.Length == 64) map[rel] = hash;
+        if (tab <= 0 || tab >= line.Length - 1)
+          throw new InvalidDataException("备份哈希清单第 " + lineNo + " 行格式无效。");
+        string relText = line.Substring(0, tab);
+        string rel = NormalizeRel(relText);
+        string hash = line.Substring(tab + 1).Trim();
+        if (rel == null || !IsHexHash(hash))
+          throw new InvalidDataException("备份哈希清单第 " + lineNo + " 行内容无效。");
+        if (map.ContainsKey(rel))
+          throw new InvalidDataException("备份哈希清单包含重复记录：" + rel);
+        map[rel] = hash.ToLowerInvariant();
       }
       return map;
     }
@@ -1675,21 +1787,11 @@ namespace TianGongSetup
         string hash = Sha256File(part);
         TryDeleteFileQuiet(b);
         File.Move(part, b);
-        using (FileStream fs = new FileStream(Path.Combine(backup, markerName), FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-          byte[] data = new UTF8Encoding(false).GetBytes("existed\n" + hash + "\n");
-          fs.Write(data, 0, data.Length);
-          fs.Flush(true);
-        }
+        WriteTextDurableAtomic(Path.Combine(backup, markerName), "existed\n" + hash + "\n");
       }
       else
       {
-        using (FileStream fs = new FileStream(Path.Combine(backup, markerName), FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-          byte[] data = new UTF8Encoding(false).GetBytes("absent\n");
-          fs.Write(data, 0, data.Length);
-          fs.Flush(true);
-        }
+        WriteTextDurableAtomic(Path.Combine(backup, markerName), "absent\n");
       }
     }
 
@@ -1706,12 +1808,11 @@ namespace TianGongSetup
         {
           string b = Path.Combine(backup, backupName);
           if (!File.Exists(b)) { failure = "备份缺少 " + backupName; return false; }
-          if (lines.Length >= 2 && !string.IsNullOrEmpty(lines[1].Trim()))
-          {
-            string actual = Sha256File(b);
-            if (!string.Equals(actual, lines[1].Trim(), StringComparison.OrdinalIgnoreCase))
-            { failure = "备份 " + backupName + " 的 SHA256 校验失败"; return false; }
-          }
+          if (lines.Length < 2 || !IsHexHash(lines[1].Trim()))
+          { failure = "备份 " + backupName + " 缺少有效 SHA256 校验记录"; return false; }
+          string actual = Sha256File(b);
+          if (!string.Equals(actual, lines[1].Trim(), StringComparison.OrdinalIgnoreCase))
+          { failure = "备份 " + backupName + " 的 SHA256 校验失败"; return false; }
           Directory.CreateDirectory(Path.GetDirectoryName(dest));
           if (File.Exists(dest)) { try { File.SetAttributes(dest, FileAttributes.Normal); } catch { } }
           CopyFileDurable(b, dest, true);
@@ -1839,8 +1940,8 @@ namespace TianGongSetup
         string deskLnk = Path.Combine(DesktopDir(), AppName + ".lnk");
         string menuLnk = Path.Combine(ProgramsDir(), AppName, AppName + ".lnk");
         string scDir = Path.Combine(backup, "__shortcuts");
-        if (!RestoreOneShortcut(deskLnk, Path.Combine(scDir, "desktop.lnk"), File.Exists(Path.Combine(scDir, "desktop.lnk")), dir)) fail("恢复桌面快捷方式失败");
-        if (!RestoreOneShortcut(menuLnk, Path.Combine(scDir, "menu.lnk"), File.Exists(Path.Combine(scDir, "menu.lnk")), dir)) fail("恢复开始菜单快捷方式失败");
+        if (!RestoreOneShortcut(deskLnk, scDir, "desktop", dir)) fail("恢复桌面快捷方式失败");
+        if (!RestoreOneShortcut(menuLnk, scDir, "menu", dir)) fail("恢复开始菜单快捷方式失败");
         // 同时恢复桌面/开始菜单快捷方式的原始用户备份副本（.tiangong-backup），避免回滚后备份被移走导致后续无法还原用户原快捷方式
         if (!RestoreShortcutSidecar(deskLnk, scDir, "desktop")) fail("恢复桌面快捷方式原始备份失败");
         if (!RestoreShortcutSidecar(menuLnk, scDir, "menu")) fail("恢复开始菜单快捷方式原始备份失败");
@@ -1962,21 +2063,23 @@ namespace TianGongSetup
         if (RollbackCore(dir, backupFull, out err))
         {
           Log("已恢复上次中断的安装: " + dir);
+          // 提交顺序必须是先删除恢复日志、再清理备份：若在两者之间断电或日志删除失败，
+          // 下次仍能凭完整日志与备份幂等重跑恢复；反向顺序会留下“日志存在但备份已删”的永久 fail-closed 卡死状态。
+          if (!DeleteJournal())
+          {
+            LastRecoveryError = "恢复已完成但无法删除恢复日志（备份已保留）：" + jp;
+            Log(LastRecoveryError);
+            return false;
+          }
           bool backupGone = !Directory.Exists(backupFull);
           if (!backupGone)
           {
             try { Directory.Delete(backupFull, true); backupGone = !Directory.Exists(backupFull); }
             catch (Exception ex) { Log("删除恢复备份失败: " + ex.Message); }
           }
-          if (DeleteJournal())
-          {
-            if (!backupGone) Log("恢复完成但备份目录未能清理（已删除恢复日志）: " + backupFull);
-            TryDeleteEmptyWorkRoot();
-            return true;
-          }
-          LastRecoveryError = "恢复已完成但无法删除恢复日志：" + jp;
-          Log(LastRecoveryError);
-          return false;
+          if (!backupGone) Log("恢复完成并已删除恢复日志，但备份目录未能清理（可稍后手动删除）: " + backupFull);
+          TryDeleteEmptyWorkRoot();
+          return true;
         }
         LastRecoveryError = "恢复中断安装未完整完成，已保留回滚日志与备份: " + dir + " :: " + err;
         Log(LastRecoveryError);
@@ -2217,6 +2320,16 @@ namespace TianGongSetup
           WriteAuxBackupMarker(backup, "__setup_marker.txt", "__setup.exe", setupPath, setupExistedBefore);
         }
         BackupRegistryState(backup);
+        // 在写恢复日志和修改任何文件之前先快照快捷方式本体与原有侧边备份：
+        // 这样载荷/清单写入中途失败时，回滚能按明确状态还原或清理，不会误删安装前已存在的快捷方式。
+        string deskLnk = Path.Combine(DesktopDir(), AppName + ".lnk");
+        string menuDir = Path.Combine(ProgramsDir(), AppName);
+        string menuLnk = Path.Combine(menuDir, AppName + ".lnk");
+        string shortcutSnapshotDir = Path.Combine(backup, "__shortcuts");
+        SnapshotShortcut(deskLnk, shortcutSnapshotDir, "desktop");
+        SnapshotShortcut(menuLnk, shortcutSnapshotDir, "menu");
+        SnapshotShortcutSidecar(deskLnk, shortcutSnapshotDir, "desktop");
+        SnapshotShortcutSidecar(menuLnk, shortcutSnapshotDir, "menu");
         bool willCreateRoot = !Directory.Exists(dir);
         if (willCreateRoot)
         {
@@ -2403,16 +2516,6 @@ namespace TianGongSetup
         WriteManifest(manifestPath, newManifest);
         if (progress != null) progress("正在配置快捷方式…", 88);
 
-        string deskLnk = Path.Combine(DesktopDir(), AppName + ".lnk");
-        string menuDir = Path.Combine(ProgramsDir(), AppName);
-        string menuLnk = Path.Combine(menuDir, AppName + ".lnk");
-        string shortcutSnapshotDir = Path.Combine(backup, "__shortcuts");
-        string deskSnap = Path.Combine(shortcutSnapshotDir, "desktop.lnk");
-        string menuSnap = Path.Combine(shortcutSnapshotDir, "menu.lnk");
-        BackupSnapshot(deskLnk, deskSnap);
-        BackupSnapshot(menuLnk, menuSnap);
-        SnapshotShortcutSidecar(deskLnk, shortcutSnapshotDir, "desktop");
-        SnapshotShortcutSidecar(menuLnk, shortcutSnapshotDir, "menu");
         try
         {
           if (desktopShortcut) InstallShortcut(deskLnk, Path.Combine(dir, AppExe), dir, prevDir);
@@ -2422,8 +2525,8 @@ namespace TianGongSetup
         }
         catch
         {
-          RestoreOneShortcut(deskLnk, deskSnap, File.Exists(deskSnap), dir);
-          RestoreOneShortcut(menuLnk, menuSnap, File.Exists(menuSnap), dir);
+          RestoreOneShortcut(deskLnk, shortcutSnapshotDir, "desktop", dir);
+          RestoreOneShortcut(menuLnk, shortcutSnapshotDir, "menu", dir);
           RestoreShortcutSidecar(deskLnk, shortcutSnapshotDir, "desktop");
           RestoreShortcutSidecar(menuLnk, shortcutSnapshotDir, "menu");
           throw;
@@ -2520,9 +2623,68 @@ namespace TianGongSetup
       }
     }
     // ---------- Remove by manifest ----------
+    static void EnsureNoReparseTree(string root)
+    {
+      if (string.IsNullOrEmpty(root)) return;
+      if (HasReparseComponent(root, root))
+        throw new InvalidOperationException("安装目录是重解析点（junction/symlink），已拒绝卸载：" + root);
+      if (!Directory.Exists(root)) return;
+      Stack<string> stack = new Stack<string>();
+      stack.Push(Path.GetFullPath(root).TrimEnd('\\'));
+      while (stack.Count > 0)
+      {
+        string cur = stack.Pop();
+        FileAttributes attr;
+        try { attr = File.GetAttributes(cur); } catch (Exception ex) { throw new InvalidOperationException("无法读取目录条目属性：" + cur + " :: " + ex.Message); }
+        if ((attr & FileAttributes.ReparsePoint) != 0)
+          throw new InvalidOperationException("安装目录内包含重解析点（junction/symlink），已拒绝卸载并保留现场：" + cur);
+        if ((attr & FileAttributes.Directory) != 0)
+        {
+          string[] entries;
+          try { entries = Directory.GetFileSystemEntries(cur); } catch (Exception ex) { throw new InvalidOperationException("无法枚举安装目录：" + cur + " :: " + ex.Message); }
+          for (int i = 0; i < entries.Length; i++) stack.Push(entries[i]);
+        }
+      }
+    }
+
+    static void DeleteEmptyDirectoriesSafe(string root)
+    {
+      if (!Directory.Exists(root) || HasReparseComponent(root, root)) return;
+      List<string> dirs = new List<string>();
+      Stack<string> stack = new Stack<string>();
+      stack.Push(Path.GetFullPath(root).TrimEnd('\\'));
+      while (stack.Count > 0)
+      {
+        string cur = stack.Pop();
+        FileAttributes attr;
+        try { attr = File.GetAttributes(cur); } catch { continue; }
+        if ((attr & FileAttributes.ReparsePoint) != 0 || (attr & FileAttributes.Directory) == 0) continue;
+        string[] subs;
+        try { subs = Directory.GetDirectories(cur); } catch { continue; }
+        for (int i = 0; i < subs.Length; i++)
+        {
+          try
+          {
+            FileAttributes sa = File.GetAttributes(subs[i]);
+            if ((sa & FileAttributes.ReparsePoint) != 0) continue; // 绝不进入重解析子目录
+          }
+          catch { continue; }
+          dirs.Add(subs[i]);
+          stack.Push(subs[i]);
+        }
+      }
+      dirs.Sort(delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
+      for (int i = 0; i < dirs.Count; i++)
+      {
+        try { if (Directory.GetFileSystemEntries(dirs[i]).Length == 0) Directory.Delete(dirs[i]); } catch { }
+      }
+      try { if (Directory.GetFileSystemEntries(root).Length == 0) Directory.Delete(root); } catch { }
+    }
+
     static int RemoveManifestFiles(string dir, Action<string, int> progress, out int preserved, bool deleteManifest = true)
     {
       preserved = 0;
+      EnsureNoReparseTree(dir);
       string manifestPath = Path.Combine(dir, ManifestName);
       if (!File.Exists(manifestPath)) throw new InvalidOperationException("找不到安装清单，无法确认文件归属，已取消卸载。");
       InstallManifest m = ReadManifest(manifestPath);
@@ -2536,6 +2698,8 @@ namespace TianGongSetup
         string dest = Path.Combine(dir, rel);
         if (IsPathInside(dest, dir) && File.Exists(dest))
         {
+          if (HasReparseComponent(dir, dest))
+            throw new InvalidOperationException("安装清单目标路径经过重解析点（junction/symlink），已拒绝删除并保留现场：" + rel);
           try
           {
             if (string.Equals(Sha256File(dest), m.Files[rel], StringComparison.OrdinalIgnoreCase))
@@ -2574,20 +2738,10 @@ namespace TianGongSetup
         catch (Exception ex) { throw new InvalidOperationException("删除安装清单失败：" + ex.Message, ex); }
       }
 
-      // 仅删除空目录，绝不递归删除
+      // 仅删除空目录，绝不递归删除；手工遍历并跳过重解析子目录，避免 Directory.GetDirectories(AllDirectories) 跟随 junction 越界
       try
       {
-        string[] dirs = Directory.GetDirectories(dir, "*", SearchOption.AllDirectories);
-        Array.Sort(dirs, delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
-        for (int i = 0; i < dirs.Length; i++)
-        {
-          try
-          {
-            if (Directory.GetFileSystemEntries(dirs[i]).Length == 0) Directory.Delete(dirs[i]);
-          }
-          catch { }
-        }
-        if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
+        DeleteEmptyDirectoriesSafe(dir);
       }
       catch (Exception ex) { Log("清理空目录失败: " + ex.Message); }
       done++;
@@ -2598,6 +2752,8 @@ namespace TianGongSetup
     static void FinishManifestRemoval(string dir)
     {
       string manifestPath = Path.Combine(dir, ManifestName);
+      if (HasReparseComponent(dir, manifestPath))
+        throw new InvalidOperationException("安装清单路径经过重解析点（junction/symlink），已拒绝删除并保留现场：" + manifestPath);
       try
       {
         if (File.Exists(manifestPath))
@@ -2609,15 +2765,9 @@ namespace TianGongSetup
       catch (Exception ex) { throw new InvalidOperationException("删除安装清单失败：" + ex.Message, ex); }
       try
       {
-        string[] dirs = Directory.GetDirectories(dir, "*", SearchOption.AllDirectories);
-        Array.Sort(dirs, delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
-        foreach (string d in dirs)
-        {
-          try { if (Directory.GetFileSystemEntries(d).Length == 0) Directory.Delete(d); } catch { }
-        }
-        if (Directory.Exists(dir) && Directory.GetFileSystemEntries(dir).Length == 0) Directory.Delete(dir);
+        DeleteEmptyDirectoriesSafe(dir);
       }
-      catch { }
+      catch (Exception ex) { Log("清理空目录失败: " + ex.Message); }
     }
 
     static void ScheduleSelfCleanup(string helperDir, string selfPath)
@@ -2688,6 +2838,8 @@ namespace TianGongSetup
       string dir = NormalizeDir(rawDir);
       if (File.Exists(JournalPath()))
         throw new InvalidOperationException("存在尚未完整恢复的安装回滚日志，已保留恢复日志与备份；请先重新运行安装程序解决权限问题完成恢复后再卸载。");
+      // 在任何快捷方式/清单/文件删除之前做整树预检，发现 junction/symlink 直接拒绝并保持现场原样。
+      EnsureNoReparseTree(dir);
       Log("开始卸载: " + dir);
       EnsureAppNotRunning();
       if (progress != null) progress("正在移除快捷方式…", 5);
@@ -2935,6 +3087,11 @@ namespace TianGongSetup
       {
         try { return IsAdministratorsGroupMemberSid(new SecurityIdentifier(args[1])) ? 0 : 1; }
         catch (Exception ex) { SafeError("测试管理员组判定失败: " + ex.Message); return 2; }
+      }
+      if (args.Length >= 2 && args[0] == "--test-service-owner")
+      {
+        try { ValidateTrustedServiceTree(args[1]); return 0; }
+        catch (Exception ex) { SafeError("服务目录树所有者校验失败: " + ex.Message); return 1; }
       }
       if (args.Length >= 1 && args[0] == "--ui-smoke")
       {
