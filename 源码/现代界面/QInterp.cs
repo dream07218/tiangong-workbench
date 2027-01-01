@@ -634,15 +634,17 @@ namespace QmModern {
           if (IsOp(Cur, ".")) { target = new MemberE { Target = target, Name = mem, Line = curLine }; mem = null; }
           else break;
         }
+        // 与多行语句解析保持一致：先读取可选的 (args)，再判断是否为带参属性赋值（如 dict.Item("b") = 9）
+        List<Expr> margs = new List<Expr>();
+        bool hasParen = false;
+        if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); hasParen = true; }
         if (mem != null && IsOp(Cur, "=")) {
           pos++;
           Expr v = ParseExpr();
           ExpectInlineEnd(allowElse);
-          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Value = v };
+          return new MemberAssignSt { Line = curLine, Target = target, Name = mem, Args = margs, Value = v };
         }
-        List<Expr> margs = new List<Expr>();
-        if (IsOp(Cur, "(")) { pos++; margs = ParseArgsParen(); }
-        else if (pos < toks.Count && !IsOp(Cur, ":") && !(allowElse && IsWord(Cur, "Else"))) {
+        if (!hasParen && pos < toks.Count && !IsOp(Cur, ":") && !(allowElse && IsWord(Cur, "Else"))) {
           while (true) {
             margs.Add(ParseExpr());
             if (IsOp(Cur, ",")) { pos++; continue; }
@@ -1912,7 +1914,8 @@ namespace QmModern {
       try {
         if (!File.Exists(full)) throw new QError(line, "文件不存在: " + full);
         return ReadTextFileAuto(full, line);
-      } catch (QError) { throw; }
+      } catch (QStopException) { throw; } // 停止请求必须原样向上抛，不能包装成“读取文件失败”脚本错误
+      catch (QError) { throw; }
       catch (Exception ex) { throw new QError(line, "读取文件失败: " + ex.Message); }
     }
 

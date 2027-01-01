@@ -280,6 +280,13 @@ try {
   $legacyMapPath = Join-Path $app1 '脚本库\.tg-legacy-hashes.tsv'
   $legacyMapText = if (Test-Path -LiteralPath $legacyMapPath) { [IO.File]::ReadAllText($legacyMapPath, [Text.Encoding]::UTF8) } else { '' }
   Check '升级记录旧版官方脚本模板哈希（供无 .tg-seeded.tsv 的旧用户副本认领更新）' ((Test-Path -LiteralPath $legacyMapPath) -and ($legacyMapText -like "*$($official.Name)`t*"))
+  # 连续升级（中间未启动程序）：已有历史哈希表必须在清理旧清单文件前读取并累积合并，不能丢失更早版本模板哈希
+  $sentinelRel = '旧版哨兵.Q'
+  $sentinelHash = ('a' * 64)
+  [IO.File]::AppendAllText($legacyMapPath, "$sentinelRel`t$sentinelHash`n", (New-Object Text.UTF8Encoding($false)))
+  $code = Invoke-Exe $Setup @('--silent-install', $app1, '--no-desktop')
+  $legacyAfter = if (Test-Path -LiteralPath $legacyMapPath) { [IO.File]::ReadAllText($legacyMapPath, [Text.Encoding]::UTF8) } else { '' }
+  Check '连续升级累积保留旧版脚本历史哈希（旧清单清理不丢历史版本）' ($code -eq 0 -and $legacyAfter.Contains("$sentinelRel`t$sentinelHash") -and ($legacyAfter -like "*$($official.Name)`t*")) "exit=$code lines=$(($legacyAfter -split "`n").Count)"
   Check '升级后桌面快捷方式未受影响' (Test-Path -LiteralPath $deskLnk)
 
   # ---------- 3. 修复安装：恢复被改动的官方脚本，保留用户新增文件 ----------
@@ -293,6 +300,25 @@ try {
   # 参数顺序无关：选项写在 --silent-install 之前、目录之后混排都应被识别
   $code = Invoke-Exe $Setup @('--no-desktop', '--hc', '--silent-install', $app1, '--repair')
   Check '静默安装参数顺序无关（--no-desktop/--hc 在 --silent-install 之前）' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $app1 '天工工作台.exe'))) "exit=$code"
+
+  # ---------- 3c. 无清单旧版目录升级：写入内置历史模板哈希基线，用户修改/新增脚本保留，未改旧模板可被认领 ----------
+  $legacyApp = Join-Path $work '旧版无清单 目录'
+  New-Item -ItemType Directory -Force -Path $legacyApp | Out-Null
+  Copy-Item -LiteralPath $appExe1 -Destination (Join-Path $legacyApp '天工工作台.exe') -Force
+  Copy-Item -LiteralPath (Join-Path $app1 '脚本库') -Destination (Join-Path $legacyApp '脚本库') -Recurse -Force
+  Remove-Item -LiteralPath (Join-Path $legacyApp '.tiangong-manifest.tsv') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath (Join-Path $legacyApp '脚本库\.tg-legacy-hashes.tsv') -Force -ErrorAction SilentlyContinue
+  $legacyOfficial = Join-Path $legacyApp ('脚本库\' + $official.Name)
+  [IO.File]::AppendAllText($legacyOfficial, $marker, $gbk)
+  Set-ItemProperty -LiteralPath "$testReg\Uninstall" -Name InstallLocation -Value $legacyApp
+  $code = Invoke-Exe $Setup @('--silent-install', $legacyApp, '--no-desktop')
+  $legacyNoManifestMap = Join-Path $legacyApp '脚本库\.tg-legacy-hashes.tsv'
+  $lnmText = if (Test-Path -LiteralPath $legacyNoManifestMap) { [IO.File]::ReadAllText($legacyNoManifestMap, [Text.Encoding]::UTF8) } else { '' }
+  $lnmLines = @($lnmText -split "`n" | Where-Object { $_.Trim().Length -gt 0 }).Count
+  Check '无清单旧版目录升级成功并写入内置历史哈希基线' ($code -eq 0 -and (Test-Path -LiteralPath (Join-Path $legacyApp '.tiangong-manifest.tsv')) -and ($lnmText -like "*$($official.Name)`t*") -and ($lnmLines -ge 10)) "exit=$code lines=$lnmLines"
+  Check '无清单旧版目录升级保留用户修改与新增脚本' ((Test-Path -LiteralPath (Join-Path $legacyApp '脚本库\我的自定义脚本.Q')) -and (Get-GbkText $legacyOfficial).Contains('e2e-user-edit-marker')) $official.Name
+  Set-ItemProperty -LiteralPath "$testReg\Uninstall" -Name InstallLocation -Value $app1
+  Remove-Item -LiteralPath $legacyApp -Recurse -Force -ErrorAction SilentlyContinue
 
   # ---------- 3b. 换目录安装：迁移用户新增/修改脚本，清理旧目录官方文件并恢复用户原桌面快捷方式 ----------
   [IO.File]::AppendAllText($official.FullName, $marker, $gbk)
@@ -337,10 +363,23 @@ try {
   New-Item -ItemType Directory -Force -Path $crashSub | Out-Null
   [IO.File]::WriteAllText((Join-Path $rec 'old.txt'), 'HALF-NEW', [Text.Encoding]::UTF8)
   [IO.File]::WriteAllText((Join-Path $rec 'created.txt'), 'SHOULD-BE-REMOVED', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $rec '.tiangong-manifest.tsv'), 'HALF-MANIFEST', [Text.Encoding]::UTF8)
   [IO.File]::WriteAllText((Join-Path $bak 'old.txt'), 'ORIGINAL-OLD', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $bak '__manifest.tsv'), 'ORIGINAL-MANIFEST', [Text.Encoding]::UTF8)
+  $bakOldHash = (Get-FileHash -LiteralPath (Join-Path $bak 'old.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+  $bakManifestHash = (Get-FileHash -LiteralPath (Join-Path $bak '__manifest.tsv') -Algorithm SHA256).Hash.ToLowerInvariant()
+  [IO.File]::WriteAllText((Join-Path $bak '__files.sha256'), "old.txt`t$bakOldHash`n__manifest.tsv`t$bakManifestHash`n", (New-Object Text.UTF8Encoding($false)))
   [IO.File]::WriteAllText((Join-Path $bak '__created.txt'), "created.txt`n", [Text.Encoding]::UTF8)
   [IO.File]::WriteAllText((Join-Path $bak '__created_dirs.txt'), "created_sub`ncreated_sub\leaf`n", (New-Object Text.UTF8Encoding($false)))
   [IO.File]::WriteAllText((Join-Path $crashStage 'junk.bin'), 'junk', [Text.Encoding]::UTF8)
+  $crashSnapDir = Join-Path $bak '__shortcuts'
+  New-Item -ItemType Directory -Force -Path $crashSnapDir | Out-Null
+  Copy-Item -LiteralPath $deskLnk -Destination (Join-Path $crashSnapDir 'desktop.lnk') -Force
+  Copy-Item -LiteralPath $menuLnk -Destination (Join-Path $crashSnapDir 'menu.lnk') -Force
+  [IO.File]::WriteAllText((Join-Path $crashSnapDir 'desktop.state'), 'absent', (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText((Join-Path $crashSnapDir 'menu.state'), 'absent', (New-Object Text.UTF8Encoding($false)))
+  $deskSnapHash = (Get-FileHash -LiteralPath $deskLnk -Algorithm SHA256).Hash
+  $menuSnapHash = (Get-FileHash -LiteralPath $menuLnk -Algorithm SHA256).Hash
   Copy-Item -LiteralPath (Join-Path $service 'uninstall.exe') -Destination (Join-Path $bak '__uninstaller.exe') -Force
   Copy-Item -LiteralPath (Join-Path $service 'setup.exe') -Destination (Join-Path $bak '__setup.exe') -Force
   $uHash = (Get-FileHash -LiteralPath (Join-Path $service 'uninstall.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -370,6 +409,7 @@ try {
   Check '崩溃恢复删除本次新建的空目录（含多级空子目录）' (-not (Test-Path -LiteralPath (Join-Path $rec 'created_sub')))
   Check '崩溃恢复清理暂存与备份目录' ((-not (Test-Path -LiteralPath $crashStage)) -and (-not (Test-Path -LiteralPath $bak)))
   Check '崩溃恢复完成后删除恢复日志并回收空 work 工作区' ((-not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))) -and (-not (Test-Path -LiteralPath $workRoot)))
+  Check '崩溃恢复成功还原新格式备份（__files.sha256 校验通过、安装清单与快捷方式快照恢复）' ((Test-Path -LiteralPath (Join-Path $rec '.tiangong-manifest.tsv')) -and ([IO.File]::ReadAllText((Join-Path $rec '.tiangong-manifest.tsv'), [Text.Encoding]::UTF8) -eq 'ORIGINAL-MANIFEST') -and ((Get-FileHash -LiteralPath $deskLnk -Algorithm SHA256).Hash -eq $deskSnapHash) -and ((Get-FileHash -LiteralPath $menuLnk -Algorithm SHA256).Hash -eq $menuSnapHash) -and (-not (Test-Path -LiteralPath ($deskLnk + '.tiangong-backup'))) -and (-not (Test-Path -LiteralPath ($menuLnk + '.tiangong-backup')))) "manifest=$([IO.File]::ReadAllText((Join-Path $rec '.tiangong-manifest.tsv'), [Text.Encoding]::UTF8))"
   Check '崩溃恢复不影响正常安装的程序与清单' ((Test-Path -LiteralPath $appExe2) -and (Test-Path -LiteralPath (Join-Path $app2 '.tiangong-manifest.tsv')))
 
   # ---------- 4b. 恢复失败保留现场：辅助文件备份哈希被篡改时回滚失败，日志/备份保留且卸载被拒绝 ----------
@@ -432,10 +472,60 @@ try {
   $corruptJournal = Join-Path $service 'pending-install.txt'
   [IO.File]::WriteAllText($corruptJournal, "truncated-journal`n", (New-Object Text.UTF8Encoding($false)))
   $code4 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
-  $corruptKept = ($code4 -eq 1) -and (Test-Path -LiteralPath $corruptJournal) -and ([IO.File]::ReadAllText($corruptJournal, [Text.Encoding]::UTF8) -eq "truncated-journal`n")
-  Check '损坏的恢复日志保留现场并拒绝继续安装（不再静默删除）' $corruptKept "exit=$code4 kept=$(Test-Path -LiteralPath $corruptJournal)"
+  $corruptKept = ($code4 -eq 1) -and (Test-Path -LiteralPath $corruptJournal) -and ([IO.File]::ReadAllText($corruptJournal, [Text.Encoding]::UTF8) -eq "truncated-journal`n") -and (-not (Test-Path -LiteralPath $workRoot))
+  Check '损坏的恢复日志保留现场并拒绝继续安装（不再静默删除，且不遗留新建 work 工作区）' $corruptKept "exit=$code4 kept=$(Test-Path -LiteralPath $corruptJournal) work=$(Test-Path -LiteralPath $workRoot)"
   Remove-Item -LiteralPath $corruptJournal -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  # ---------- 4e. work 下备份路径缺失或损坏：fail-closed 保留日志与现场 ----------
+  $missRec = Join-Path $work 'recover_missing_backup_app'
+  New-Item -ItemType Directory -Force -Path $missRec | Out-Null
+  [IO.File]::WriteAllText((Join-Path $missRec 'keep.txt'), 'KEEP-MISSING', [Text.Encoding]::UTF8)
+  $missingBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($missRec, $missingBak, ''), (New-Object Text.UTF8Encoding($false)))
+  $code5 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $missingFailClosed = ($code5 -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath (Join-Path $missRec 'keep.txt'))
+  Check 'work 下备份目录缺失时恢复 fail-closed：保留恢复日志与现场并拒绝继续安装' $missingFailClosed "exit=$code5 journal=$(Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
+  $fileBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  [IO.File]::WriteAllText($fileBak, 'NOT-A-DIRECTORY', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($missRec, $fileBak, ''), (New-Object Text.UTF8Encoding($false)))
+  $code6 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $fileFailClosed = ($code6 -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $fileBak)
+  Check 'work 下备份路径被替换为普通文件时恢复 fail-closed：保留日志与现场' $fileFailClosed "exit=$code6 journal=$(Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $fileBak, $missRec, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  # ---------- 4f. 回滚记录损坏 / 新装根目录回滚后非空：计失败并保留日志与备份，不再静默跳过 ----------
+  $badListRec = Join-Path $work 'recover_badlist_app'
+  $badListBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  $badListStage = Join-Path $workRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $badListRec, $badListBak, $badListStage | Out-Null
+  [IO.File]::WriteAllText((Join-Path $badListBak '__created.txt'), "..\evil.txt`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText((Join-Path $badListBak '__uninstall_registry.txt'), "present`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($badListRec, $badListBak, $badListStage), (New-Object Text.UTF8Encoding($false)))
+  $code7 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $badListKept = ($code7 -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $badListBak)
+  Check '回滚清单含非法新建文件路径时计失败并保留恢复日志/备份（不再静默跳过）' $badListKept "exit=$code7 journal=$(Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $badListBak, $badListRec, $badListStage, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+  $rootRec = Join-Path $work 'recover_nonempty_root_app'
+  $rootBak = Join-Path $workRoot ('backup-' + [guid]::NewGuid().ToString('N'))
+  $rootStage = Join-Path $workRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $rootRec, $rootBak, $rootStage | Out-Null
+  [IO.File]::WriteAllText((Join-Path $rootRec 'untracked-leftover.txt'), 'LEFTOVER', [Text.Encoding]::UTF8)
+  [IO.File]::WriteAllText((Join-Path $rootBak '__created_root.txt'), '1', (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText((Join-Path $rootBak '__uninstall_registry.txt'), "present`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllLines((Join-Path $service 'pending-install.txt'), @($rootRec, $rootBak, $rootStage), (New-Object Text.UTF8Encoding($false)))
+  $code8 = Invoke-Exe $Setup @('--silent-install', $badTargetFile)
+  $rootNonEmptyKept = ($code8 -eq 1) -and (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt')) -and (Test-Path -LiteralPath $rootBak) -and (Test-Path -LiteralPath (Join-Path $rootRec 'untracked-leftover.txt'))
+  Check '新建安装根目录回滚后仍非空时计失败并保留现场（不再静默跳过）' $rootNonEmptyKept "exit=$code8 journal=$(Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))"
+  Remove-Item -LiteralPath (Join-Path $service 'pending-install.txt') -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $rootBak, $rootRec, $rootStage, $workRoot -Recurse -Force -ErrorAction SilentlyContinue
 
   # ---------- 5. 卸载（当前安装为换目录后的 app2）：只删清单内未改动文件，保留用户脚本，自清理助手/日志 ----------
   $code = Invoke-Exe (Join-Path $service 'uninstall.exe') @('--silent-uninstall', $app2)
@@ -494,6 +584,39 @@ try {
   Check '--no-desktop 未配合 --silent-install 返回退出码 2' ($code -eq 2) "exit=$code"
   $code = Invoke-Exe $Setup @('--repair-ui', (Join-Path $work 'x'), '--silent-install', (Join-Path $work 'y'))
   Check '--repair-ui 与 --silent-install 互斥返回退出码 2' ($code -eq 2) "exit=$code"
+  $codeAdm = Invoke-Exe $Setup @('--test-admin-member', 'S-1-5-32-544')
+  $codeUsr = Invoke-Exe $Setup @('--test-admin-member', 'S-1-5-32-545')
+  Check '管理员所有者可信判定：Administrators 组 SID 接受、Users 组 SID 拒绝' ($codeAdm -eq 0 -and $codeUsr -eq 1) "admins=$codeAdm users=$codeUsr"
+
+  # ---------- 9. 重解析点防护：安装根目录或已有脚本子目录为 junction 时在写入前拒绝 ----------
+  $rpReal = Join-Path $work 'junction_real'
+  $rpLink = Join-Path $work 'junction_link'
+  New-Item -ItemType Directory -Force -Path $rpReal | Out-Null
+  New-Item -ItemType Junction -Path $rpLink -Target $rpReal | Out-Null
+  try {
+    $code9 = Invoke-Exe $Setup @('--silent-install', $rpLink, '--no-desktop')
+    Check '安装根目录为 junction 时在写入前拒绝且不触碰真实目录' ($code9 -ne 0 -and @(Get-ChildItem -LiteralPath $rpReal -Force).Count -eq 0 -and -not (Test-Path -LiteralPath (Join-Path $rpReal '.tiangong-manifest.tsv'))) "exit=$code9"
+  } finally { & cmd.exe /c rmdir "$rpLink" | Out-Null }
+
+  $rpApp = Join-Path $work 'reparse_child_app'
+  $code10 = Invoke-Exe $Setup @('--silent-install', $rpApp, '--no-desktop')
+  $rpWebLink = Join-Path $rpApp '脚本库\网页'
+  $rpOutside = Join-Path $work 'reparse_outside'
+  if ($code10 -eq 0 -and (Test-Path -LiteralPath $rpWebLink)) {
+    Move-Item -LiteralPath $rpWebLink -Destination $rpOutside
+    New-Item -ItemType Junction -Path $rpWebLink -Target $rpOutside | Out-Null
+    $rpExeHashBefore = (Get-FileHash -LiteralPath (Join-Path $rpApp '天工工作台.exe') -Algorithm SHA256).Hash
+    $rpOutFile = Get-ChildItem -LiteralPath $rpOutside -Filter '*.Q' -File | Sort-Object Name | Select-Object -First 1
+    $rpOutHashBefore = (Get-FileHash -LiteralPath $rpOutFile.FullName -Algorithm SHA256).Hash
+    try {
+      $code11 = Invoke-Exe $Setup @('--silent-install', $rpApp, '--no-desktop')
+      $rpExeHashAfter = (Get-FileHash -LiteralPath (Join-Path $rpApp '天工工作台.exe') -Algorithm SHA256).Hash
+      $rpOutHashAfter = (Get-FileHash -LiteralPath $rpOutFile.FullName -Algorithm SHA256).Hash
+      Check '升级目标脚本子目录为 junction 时写前预检拒绝，程序与外部目录均未被改动' ($code11 -ne 0 -and $rpExeHashBefore -eq $rpExeHashAfter -and $rpOutHashBefore -eq $rpOutHashAfter -and -not (Test-Path -LiteralPath (Join-Path $service 'pending-install.txt'))) "upgrade=$code11"
+    } finally { & cmd.exe /c rmdir "$rpWebLink" | Out-Null }
+  } else {
+    Check '升级目标脚本子目录为 junction 时写前预检拒绝，程序与外部目录均未被改动' $false "prep=$code10"
+  }
 }
 finally {
   Remove-Item Env:TIANGONG_TEST_ROOT -ErrorAction SilentlyContinue

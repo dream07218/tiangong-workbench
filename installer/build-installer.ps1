@@ -163,8 +163,10 @@ try {
   New-Item -ItemType Directory -Force -Path $setupWorkDir | Out-Null
   $setupName = "TianGong-Workbench-v$Version-Setup.exe"
   $setupWork = Join-Path $setupWorkDir $setupName
+  $legacyBaseline = Join-Path $PSScriptRoot 'legacy-script-hashes.tsv'
+  if (-not (Test-Path -LiteralPath $legacyBaseline)) { throw "缺少旧版脚本哈希基线：$legacyBaseline" }
   $setupDefines = if ($DevTools) { @('/define:DEV_TOOLS') } else { @() }
-  Invoke-Csc -CompilerArgs ($common + $setupDefines + ('/resource:{0},payload.zip' -f $payload) + ('/resource:{0},uninstaller.bin' -f $uninstaller) + ('/out:{0}' -f $setupWork) + $source) -Label '安装程序'
+  Invoke-Csc -CompilerArgs ($common + $setupDefines + ('/resource:{0},payload.zip' -f $payload) + ('/resource:{0},uninstaller.bin' -f $uninstaller) + ('/resource:{0},legacy-script-hashes.tsv' -f $legacyBaseline) + ('/out:{0}' -f $setupWork) + $source) -Label '安装程序'
 
   $setup = Join-Path $OutDir $setupName
   Copy-Item -LiteralPath $setupWork -Destination $setup -Force
